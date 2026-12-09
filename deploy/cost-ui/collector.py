@@ -3,6 +3,7 @@
 
 import json
 import importlib.util
+import io
 from contextlib import closing
 from threading import BoundedSemaphore
 import os
@@ -174,7 +175,15 @@ def collect_stream(db, api, name, uid, generation, previous):
         return
     latest = datetime.fromisoformat(cursor) if cursor else None
     since = (latest - OVERLAP).isoformat() if latest and not previous else None
-    with db, api.logs(name, previous, since) as response:
+    try:
+        response = api.logs(name, previous, since)
+    except HTTPError as error:
+        # The kubelet answers 400 once the earlier container's log is gone,
+        # as after a node reboot: nothing is left to read, now or later.
+        if not (previous and error.code == 400):
+            raise
+        response = io.BytesIO()
+    with db, response:
         for line in response:
             stamp, separator, body = line.partition(b" ")
             if not separator:

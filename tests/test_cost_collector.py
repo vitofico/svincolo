@@ -167,6 +167,21 @@ class CollectorTest(unittest.TestCase):
         api.current = b""
         self.assertEqual(collector.collect(self.db, api), [])
 
+    def test_previous_log_gone_after_node_reboot_is_not_an_error(self):
+        api = FakeAPI()
+        api.restart = 1
+        api.current = line("current")
+        api.previous = HTTPError("https://irrelevant", 400, "previous terminated container not found", None, None)
+        self.assertEqual(collector.collect(self.db, api), [])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM usage").fetchone(), (1,))
+        self.assertEqual(collector.collect(self.db, api), [])
+        self.assertEqual([previous for _, previous, _ in api.calls].count(True), 1)
+        api.current = HTTPError("https://irrelevant", 400, "bad request", None, None)
+        self.assertEqual(
+            collector.collect(self.db, api),
+            ["current log read: HTTP 400", "no current router logs"],
+        )
+
     def test_render_filters_month_and_preserves_snapshot_on_failure(self):
         api = FakeAPI()
         api.current = line("current") + line("last-month", NOW - timedelta(days=30))
