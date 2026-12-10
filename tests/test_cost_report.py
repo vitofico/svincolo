@@ -135,7 +135,7 @@ class CostReportTest(unittest.TestCase):
         self.assertIn("unlisted &amp; model", html.stdout)
         self.assertIn("Partial estimate", html.stdout)
         self.assertIn("1 missing usage · 1 unpriced", html.stdout)
-        self.assertNotIn("<script>", html.stdout)
+        self.assertEqual(re.findall(r"<script[^>]*>", html.stdout), ['<script id="appearance-script">'])
         self.assertNotIn("outside the month", html.stdout)
 
     def test_native_usage_groups_with_legacy_tsv_and_ranks_apps_in_html(self):

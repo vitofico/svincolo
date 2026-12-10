@@ -30,6 +30,8 @@ the same API surface. [Configure model tiers and discovery](docs/configuration.m
 
 ## Releases
 
+See [what’s new](CHANGELOG.md).
+
 After the checks on `main` pass, CI publishes a multi-architecture Docker image
 and the same static Linux binaries tested inside it. The image and GitHub
 Release share a UTC CalVer tag, `YYYY.MM.MICRO`, starting at `0` each month.

@@ -390,17 +390,58 @@ def model_row(provider, model, surface, row):
 
 # Colors belong to API surfaces, so a legend keeps its meaning across months.
 API_COLORS = {
-    "managed_chat": ("Managed chat", "#bdaaff"),
-    "messages": ("Messages", "#78c9b1"),
-    "responses": ("Responses", "#83b9ff"),
-    "embeddings": ("Embeddings", "#f3cc75"),
-    "transcriptions": ("Transcriptions", "#ff957b"),
-    "images": ("Images", "#e79bd8"),
+    "managed_chat": ("Managed chat", "light-dark(#6f5c99, #bdaaff)"),
+    "messages": ("Messages", "light-dark(#367561, #78c9b1)"),
+    "responses": ("Responses", "light-dark(#28659a, #7fb7e3)"),
+    "embeddings": ("Embeddings", "light-dark(#856222, #f3cc75)"),
+    "transcriptions": ("Transcriptions", "light-dark(#a64b37, #ff957b)"),
+    "images": ("Images", "light-dark(#985482, #e79bd8)"),
 }
-APP_COLORS = [
-    ("#e9e3ff", "#614aa1"), ("#ffe7d7", "#9b522e"),
-    ("#def2eb", "#2a6d59"), ("#dfebfd", "#40658a"),
-]
+
+# The alias editor is deployed independently. Keep its browser preference in sync.
+APPEARANCE_SCRIPT = """(() => {
+  const key = "svincolo-appearance";
+  const apply = value => {
+    document.documentElement.dataset.appearance =
+      value === "light" || value === "dark" ? value : "system";
+  };
+  try { apply(localStorage.getItem(key)); } catch {}
+  document.addEventListener("DOMContentLoaded", () => {
+    const picker = document.querySelector(".appearance");
+    const select = picker.querySelector("select");
+    select.value = document.documentElement.dataset.appearance || "system";
+    select.addEventListener("change", () => {
+      apply(select.value);
+      try { localStorage.setItem(key, select.value); } catch {}
+    });
+    picker.hidden = false;
+  });
+})();"""
+
+APPEARANCE_CONTROL = """<label class="appearance" hidden>Appearance <select>
+<option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option>
+</select></label>"""
+
+
+def report_head(title):
+    css = Path(__file__).with_name("cost-dashboard.css").read_text(encoding="utf-8")
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="favicon.ico?v=2"><title>{escape(title)}</title>
+<script id="appearance-script">{APPEARANCE_SCRIPT}</script><style>{css}</style></head>"""
+
+
+def report_nav(section_links="", actions=""):
+    return f"""<div class="top"><div class="nav-inner">
+<a class="brand" href="#overview"><i class="mark" aria-hidden="true"></i>Svincolo</a>
+<nav aria-label="Report sections">{section_links}</nav>
+<div class="nav-actions">{APPEARANCE_CONTROL}{actions}</div></div></div>"""
+
+
+def unavailable_html():
+    return f"""{report_head("API costs unavailable")}
+<body>{report_nav()}<main><header id="overview" class="title-row"><h1>API costs unavailable</h1></header>
+<aside>The collector has yet to produce a report.</aside></main></body></html>"""
 
 
 def write_html(month, groups, malformed, *, period_label=None):
@@ -415,7 +456,6 @@ def write_html(month, groups, malformed, *, period_label=None):
         total.add(row)
 
     period = period_label or date.fromisoformat(month + "-01").strftime("%B %Y")
-    css = Path(__file__).with_name("cost-dashboard.css").read_text(encoding="utf-8")
     export = io.StringIO()
     write_tsv(groups, export)
     encoded = base64.b64encode(export.getvalue().encode()).decode()
@@ -431,7 +471,7 @@ def write_html(month, groups, malformed, *, period_label=None):
             end += share
         legend.append(f'<a href="#api-{name}" style="--tone:{color}"><i class="dot"></i>'
                       f'<span>{short}</span><b>{share:.1f}%</b></a>')
-    gradient = f"conic-gradient({', '.join(stops)})" if stops else "#494355"
+    gradient = f"conic-gradient({', '.join(stops)})" if stops else "var(--line)"
     text_input = total.input_tokens + total.cache_read_input_tokens + total.cache_creation_input_tokens
     duration = total.audio_duration_ms + total.uploaded_audio_duration_ms
     has_duration = total.audio_duration_attempts or total.uploaded_duration_attempts
@@ -440,14 +480,11 @@ def write_html(month, groups, malformed, *, period_label=None):
                   else counted(total.audio_duration_attempts + total.uploaded_duration_attempts, "measured clip"))
     completeness = not (total.unknown_usage_attempts or total.unpriced_attempts)
     coverage_text = ("Complete" if completeness else "Partial") if total.attempts else "No activity"
-    print(f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" href="favicon.ico?v=2"><title>Svincolo · Usage &amp; spend · {month}</title><style>{css}</style></head>
-<body><div class="top"><div class="nav-inner">
-<a class="brand" href="#overview"><i class="mark" aria-hidden="true"></i>Svincolo</a>
-<nav aria-label="Report sections"><a href="#overview">Overview</a><a href="#apps">Apps</a><a href="#apis">APIs</a></nav>
-<a class="export" download="svincolo-{month}.tsv" href="data:text/tab-separated-values;base64,{encoded}"><span aria-hidden="true">↓</span> Export TSV</a>
-</div></div>
+    sections = '<a href="#overview">Overview</a><a href="#apps">Apps</a><a href="#apis">APIs</a>'
+    export_link = (f'<a class="export" download="svincolo-{month}.tsv" '
+                   f'href="data:text/tab-separated-values;base64,{encoded}"><span aria-hidden="true">↓</span> Export TSV</a>')
+    print(f"""{report_head(f"Svincolo · Usage & spend · {month}")}
+<body>{report_nav(sections, export_link)}
 <main><header id="overview" class="title-row"><h1>Usage &amp; spend</h1>
 <div class="period-stamp"><time datetime="{month}">{period}</time><small>UTC</small></div></header>
 <section class="hero" aria-label="Spend and share by API">
@@ -470,13 +507,12 @@ def write_html(month, groups, malformed, *, period_label=None):
         print('<div class="headings app-grid" aria-hidden="true"><span>Application</span><span>Calls</span>'
               '<span>Share</span><span class="money">Cost · USD</span><span></span></div>')
     ranked = sorted(apps, key=lambda name: (-caller_totals[name].known_cost_usd, name))
-    for index, caller in enumerate(ranked):
+    for caller in ranked:
         subtotal = caller_totals[caller]
         name = escape(caller)
         share = float(100 * subtotal.known_cost_usd / total.known_cost_usd) if total.known_cost_usd else 0
-        tint, letter = APP_COLORS[index % len(APP_COLORS)]
         partial = ' <span class="partial">(partial)</span>' if subtotal.unknown_usage_attempts or subtotal.unpriced_attempts else ''
-        print(f"""<details><summary class="app-grid" style="--tint:{tint};--letter:{letter};--share:{share:.4f}%">
+        print(f"""<details><summary class="app-grid" style="--share:{share:.4f}%">
 <span class="app-name"><i class="monogram" aria-hidden="true">{escape(caller[:1].upper())}</i><span class="caller">{name}</span></span>
 <span>{subtotal.requests:,}<span class="sr"> {"request" if subtotal.requests == 1 else "requests"}</span></span>
 <span class="share"><span class="track"><i></i></span>{share:.1f}%<span class="sr"> of known spend</span></span>
@@ -502,7 +538,8 @@ def write_html(month, groups, malformed, *, period_label=None):
 Local provider fees exclude hosting. Tool and storage fees are separate.""")
     if malformed:
         print(f" Skipped {malformed:,} non-JSON log lines.")
-    print("</footer></main></body></html>")
+    print('<p><a href="https://github.com/vitofico/svincolo/blob/main/CHANGELOG.md">What’s new</a></p>'
+          '</footer></main></body></html>')
 
 
 def main():

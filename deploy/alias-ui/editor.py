@@ -27,6 +27,92 @@ PROVIDERS = {"openai": ("OpenAI", "https://api.openai.com/v1"),
 TIERS = {"low", "medium", "high"}
 MANAGED = {"structured_modes", "validation_retries", "default_max_tokens"}
 
+# The cost report ships separately. Keep its browser preference in sync.
+APPEARANCE_SCRIPT = """(() => {
+  const key = "svincolo-appearance";
+  const apply = value => {
+    document.documentElement.dataset.appearance =
+      value === "light" || value === "dark" ? value : "system";
+  };
+  try { apply(localStorage.getItem(key)); } catch {}
+  document.addEventListener("DOMContentLoaded", () => {
+    const picker = document.querySelector(".appearance");
+    const select = picker.querySelector("select");
+    select.value = document.documentElement.dataset.appearance || "system";
+    select.addEventListener("change", () => {
+      apply(select.value);
+      try { localStorage.setItem(key, select.value); } catch {}
+    });
+    picker.hidden = false;
+  });
+})();"""
+APPEARANCE_HASH = base64.b64encode(hashlib.sha256(APPEARANCE_SCRIPT.encode()).digest()).decode()
+
+APPEARANCE_CONTROL = """<label class="appearance" hidden>Appearance <select>
+<option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option>
+</select></label>"""
+
+EDITOR_CSS = """
+:root {
+  color-scheme: light dark;
+  --paper: light-dark(#f6f1e7, #292621);
+  --ink: light-dark(#292621, #f6f1e7);
+  --surface: light-dark(#fffcf6, #332f29);
+  --muted: light-dark(#625c52, #c4bcb0);
+  --line: light-dark(#ddd4c6, #544d43);
+  --control: light-dark(#908578, #898075);
+  --accent: light-dark(#28659a, #7fb7e3);
+  --accent-ink: light-dark(#fff, #202c37);
+  --accent-surface: light-dark(#e8f0f7, #263846);
+  --success: light-dark(#2d5a40, #a4d5ad);
+  --success-bg: light-dark(#e4ecdf, #253b2d);
+  --warning: light-dark(#94420d, #f6b780);
+  --error: light-dark(#9e3730, #f2a297);
+  font: 16px/1.5 Inter, "Segoe UI", system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--paper);
+}
+:root[data-appearance="light"] { color-scheme: light; }
+:root[data-appearance="dark"] { color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+.top { background: var(--surface); border-bottom: 1px solid var(--line); }
+.top-inner, main { width: min(52rem, 100% - 2rem); margin: auto; }
+.top-inner { min-height: 70px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; }
+.brand { display: inline-flex; align-items: center; gap: .55rem; font-weight: 680; text-decoration: none; }
+.brand img { width: 30px; height: 30px; }
+.appearance:not([hidden]) { display: flex; align-items: center; gap: .4rem; color: var(--muted); font-size: .82rem; }
+main { padding: 1.65rem 0 4rem; }
+h1 { margin: 0; font-size: clamp(2.1rem, 6vw, 3rem); line-height: 1.15; letter-spacing: -.055em; }
+h2 { font-size: 1.15rem; margin: 0; }
+h3 { margin: .2rem 0; }
+p { margin: .35rem 0 .8rem; color: var(--muted); }
+a { color: var(--accent); text-underline-offset: .15em; }
+nav { display: flex; flex-wrap: wrap; gap: .5rem 1rem; margin: .7rem 0; font-size: .88rem; font-weight: 600; }
+section { padding: 1.18rem; background: var(--surface); border: 1px solid var(--line); border-radius: .75rem; margin-top: .8rem; }
+.route { border-inline-start: 3px solid var(--accent); }
+.route h2 { color: var(--accent); }
+form { display: flex; gap: .55rem; flex-wrap: wrap; align-items: end; margin-top: .55rem; }
+form label { display: grid; gap: .2rem; min-width: 0; max-width: 100%; }
+select, input, button { font: inherit; padding: .5rem .65rem; border-radius: .42rem; border: 1px solid var(--control); max-width: 100%; color: var(--ink); background: var(--surface); }
+form :is(select, input, button) { min-height: 2.6rem; }
+input::placeholder { color: var(--muted); opacity: 1; }
+select[name=model] { background-color: var(--accent-surface); }
+button { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); cursor: pointer; font-weight: 600; }
+button:hover { text-decoration: underline; }
+:where(a, summary, select, input, button):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+#budgets { margin-top: 2rem; }
+details { margin-top: .7rem; }
+summary { cursor: pointer; color: var(--accent); font-size: .87rem; }
+details button { color: var(--error); background: var(--surface); border-color: var(--error); }
+[role=status] { color: var(--success); background: var(--success-bg); border-left: 3px solid var(--success); padding: .6rem .8rem; }
+.key-active { color: var(--success); }
+.key-pending { color: var(--warning); }
+.key-rejected { color: var(--error); }
+footer { margin-top: 1.4rem; font-size: .85rem; }
+@media (max-width: 350px) { .top-inner { padding: .55rem 0; } }
+"""
+
 
 class Invalid(ValueError):
     pass
@@ -237,8 +323,12 @@ def page(text, revision, notice="", states=None):
     key_forms = []
     for provider in sorted(provider_key_files(config)):
         label = PROVIDERS[provider][0]
+        status = states.get(provider, "Key required")
+        status_class = ("key-rejected" if "rejected" in status else
+                        "key-active" if status == "Active" else "key-pending")
         key_forms.append(f'<form method="post">{fields("provider_key", provider)}'
-                         f'<label>{escape(label)} API key · {escape(states.get(provider, "Key required"))}<input type="password" name="api_key" '
+                         f'<label><span class="{status_class}">{escape(label)} API key · {escape(status)}</span>'
+                         '<input type="password" name="api_key" '
                          'autocomplete="new-password" spellcheck="false" maxlength="1024" required></label>'
                          '<button>Submit key</button></form>')
     keys_section = ('<section id="provider-keys"><h2>Provider API keys</h2>'
@@ -275,17 +365,26 @@ def page(text, revision, notice="", states=None):
             remove = (f'<details><summary>Remove alias</summary><form method="post">{fields("delete", name)}'
                       f'<button>Confirm removal of {escape(name)}</button></form></details>')
         current = "latest/" + followers[name] if name in followers else r["upstream_model"]
-        cards.append(f'<section><h2>{escape(name)}</h2><p>Used by {escape(", ".join(callers))}</p>'
+        cards.append(f'<section class="route"><h2>{escape(name)}</h2><p>Used by {escape(", ".join(callers))}</p>'
                      f'<form method="post">{fields("update", name)}{select(current, family_only=name in TIERS)}'
                      f'<button>Save destination</button></form>{remove}</section>')
-    return rf"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="icon" href="favicon.ico?v=2"><title>Operator settings · Svincolo</title><style>
-*{{box-sizing:border-box}}body{{background:#f5f3ed;color:#202720;font:16px/1.5 Inter,system-ui,sans-serif;margin:0}}main{{max-width:54rem;margin:auto;padding:2rem 1rem 4rem}}h1{{font-size:2.6rem;letter-spacing:-.05em;margin:.5rem 0}}h2{{font-size:1.15rem;margin:0}}section{{padding:1.25rem;background:#fff;border:1px solid #cdcfc4;border-radius:.6rem;margin-top:1rem}}p{{margin:.35rem 0 .8rem}}form{{display:flex;gap:.5rem;flex-wrap:wrap}}select,input,button{{font:inherit;padding:.55rem;border-radius:.35rem;border:1px solid #9ca79b;max-width:100%}}button{{background:#214b37;color:white;cursor:pointer}}label{{display:grid;gap:.2rem}}form{{align-items:end}}h3{{margin:.2rem 0}}#budgets{{margin-top:2rem}}summary{{cursor:pointer}}details{{margin-top:.65rem}}a{{color:#214b37}}[role=status]{{background:#e4ecdf;padding:.7rem}}
-</style><main><a href="{escape(os.environ.get('DASHBOARD_URL', '/'), quote=True)}">Svincolo dashboard</a><h1>Model aliases</h1><a href="#budgets">Spending caps</a> {'<a href="#provider-keys">Provider API keys</a>' if key_forms else ''}
+    budgets = budget_forms(config)
+    links = ('<a href="#budgets">Spending caps</a>' if budgets else '') + (
+        '<a href="#provider-keys">Provider API keys</a>' if key_forms else '')
+    nav = f'<nav aria-label="Operator settings">{links}</nav>' if links else ''
+    return rf"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="favicon.ico?v=2"><title>Operator settings · Svincolo</title>
+<script id="appearance-script">{APPEARANCE_SCRIPT}</script><style>{EDITOR_CSS}</style></head>
+<body><header class="top"><div class="top-inner">
+<a class="brand" href="{escape(os.environ.get('DASHBOARD_URL', '/'), quote=True)}"><img src="favicon.ico?v=2" alt="">Svincolo dashboard</a>
+{APPEARANCE_CONTROL}</div></header>
+<main><h1>Model aliases</h1>{nav}
 <p>New aliases appear in Spunto. Saving a shared alias changes its destination for every app listed.</p>
 {('<p role="status">'+escape(notice)+'</p>') if notice else ''}
 <section><h2>Create an alias</h2><form method="post">{fields("create")}<input aria-label="Alias name" name="name" placeholder="Alias name" pattern="[a-z][a-z0-9_\-]{{0,62}}" required maxlength="63">{select()}<button>Create alias</button></form></section>
-{''.join(cards)}{keys_section}{budget_forms(config)}</main></html>"""
+{''.join(cards)}{keys_section}{budgets}
+<footer><a href="https://github.com/vitofico/svincolo/blob/main/CHANGELOG.md">What’s new</a></footer>
+</main></body></html>"""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -299,7 +398,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; "
+                         "form-action 'self'; frame-ancestors 'none'; base-uri 'none'; "
+                         f"script-src 'sha256-{APPEARANCE_HASH}'")
         for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()

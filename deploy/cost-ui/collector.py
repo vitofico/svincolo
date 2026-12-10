@@ -15,6 +15,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from html import escape
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,6 +34,8 @@ RENDERER = Path("/app/cost-report.py")
 POLL_SECONDS = 30
 OVERLAP = timedelta(minutes=2)
 STALE_AFTER = timedelta(seconds=90)
+# Only the fixed appearance script from the report renderer may run.
+APPEARANCE_HASH = "IfqjIpuZCGjeAmvOHn7KmhtiyEhSe/fAz7r42wxTpZk="
 EVENTS = ("managed_chat_usage", "native_usage")
 EVENT_MARKERS = tuple(f'"{event}"'.encode() for event in EVENTS)
 IDENTIFIERS = ("request_id", "caller", "provider", "upstream_model")
@@ -293,6 +296,17 @@ class Dashboard(ThreadingHTTPServer):
     refresh = Refresh()
 
 
+@lru_cache(maxsize=1)
+def load_renderer(path):
+    spec = importlib.util.spec_from_file_location("svincolo_pricing", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load renderer from {path}")
+    renderer = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = renderer
+    spec.loader.exec_module(renderer)
+    return renderer
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -352,12 +366,16 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 RANGE_SLOTS.release()
         if page is None:
-            page = (
-                "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">"
-                "<link rel=icon href='favicon.ico?v=2'><title>API costs unavailable</title><main>"
-                "<h1>API costs unavailable</h1>"
-                "<p>The collector has yet to produce a report.</p></main></html>"
-            )
+            try:
+                page = load_renderer(RENDERER).unavailable_html()
+            except (OSError, ImportError, AttributeError):
+                page = (
+                    "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">"
+                    "<meta name=\"color-scheme\" content=\"light dark\">"
+                    "<link rel=icon href='favicon.ico?v=2'><title>API costs unavailable</title><main>"
+                    "<h1>API costs unavailable</h1>"
+                    "<p>The collector has yet to produce a report.</p></main></html>"
+                )
         else:
             age = now - refresh.rendered if refresh.rendered else timedelta.max
             clock = refresh.rendered.strftime("%Y-%m-%d %H:%M:%S UTC") if refresh.rendered else "pending"
@@ -370,11 +388,12 @@ class Handler(BaseHTTPRequestHandler):
                     f"Collection is stale or incomplete. Snapshot refreshed {clock} "
                     f"({age_seconds:,} seconds ago)."
                 )
-            page = page.replace("<main>", f'<main><p class="period">{message}</p>', 1)
-        selector = (f'<form class="report-dates" method="get"><label>From <input type="date" name="start" value="{first}" required></label> '
-                    f'<label>Through <input type="date" name="end" value="{last}" required></label> '
-                    '<button>Show period</button></form>')
-        page = page.replace("</header>", "</header>" + selector, 1)
+            period_class = "period" if status == 200 else "period stale"
+            page = page.replace("<main>", f'<main><p class="{period_class}">{message}</p>', 1)
+            selector = (f'<form class="report-dates" method="get"><label>From <input type="date" name="start" value="{first}" required></label> '
+                        f'<label>Through <input type="date" name="end" value="{last}" required></label> '
+                        '<button>Show period</button></form>')
+            page = page.replace("</header>", "</header>" + selector, 1)
         if os.environ.get("SVINCOLO_SPEND_DIR"):
             import spend
             try:
@@ -393,7 +412,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; "
+                         f"script-src 'sha256-{APPEARANCE_HASH}'")
         self.end_headers()
         if self.command == "GET":
             self.wfile.write(body)
@@ -425,10 +446,7 @@ def main():
     if os.environ.get("SVINCOLO_SPEND_DIR"):
         import spend
         spend.initialize()
-        spec = importlib.util.spec_from_file_location("svincolo_pricing", RENDERER)
-        pricing = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = pricing
-        spec.loader.exec_module(pricing)
+        pricing = load_renderer(RENDERER)
     last_log = None
     while True:
         begin = time.monotonic()

@@ -1,11 +1,14 @@
 """Exercise usage collection, replay, and local rendering without a cluster."""
 
+import base64
 from datetime import datetime, timedelta, timezone
+import hashlib
 from http.client import IncompleteRead
 import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -215,12 +218,13 @@ class CollectorTest(unittest.TestCase):
             handler.command = "GET"
             handler.wfile = io.BytesIO()
             response = []
+            headers = {}
             handler.send_response = response.append
-            handler.send_header = lambda *_: None
+            handler.send_header = headers.__setitem__
             handler.end_headers = lambda: None
-            with patch.object(collector, "REPORT", report):
+            with patch.multiple(collector, REPORT=report, RENDERER=ROOT / "scripts/cost-report.py"):
                 handler.do_GET()
-            return response[0], handler.wfile.getvalue().decode()
+            return response[0], handler.wfile.getvalue().decode(), headers
 
         now = datetime.now(timezone.utc)
         ready = fetch(collector.Refresh(now, True))
@@ -228,10 +232,16 @@ class CollectorTest(unittest.TestCase):
         self.assertIn("Last refreshed", ready[1])
         for refresh in (collector.Refresh(now, False),
                         collector.Refresh(now - collector.STALE_AFTER - timedelta(seconds=1), True)):
-            response, body = fetch(refresh)
+            response, body, _ = fetch(refresh)
             self.assertEqual(response, 503)
             self.assertIn("Collection is stale or incomplete", body)
+            self.assertIn('class="period stale"', body)
             self.assertIn("Report", body)
-        response, body = fetch(collector.Refresh())
+        response, body, headers = fetch(collector.Refresh())
         self.assertEqual(response, 503)
         self.assertIn("API costs unavailable", body)
+        scripts = re.findall(r'<script id="appearance-script">(.*?)</script>', body, re.S)
+        self.assertEqual(len(scripts), 1)
+        digest = base64.b64encode(hashlib.sha256(scripts[0].encode()).digest()).decode()
+        self.assertIn(f"script-src 'sha256-{digest}'", headers["Content-Security-Policy"])
+        self.assertIn('class="appearance"', body)
