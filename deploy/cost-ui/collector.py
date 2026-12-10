@@ -34,8 +34,11 @@ RENDERER = Path("/app/cost-report.py")
 POLL_SECONDS = 30
 OVERLAP = timedelta(minutes=2)
 STALE_AFTER = timedelta(seconds=90)
-# Only the fixed appearance script from the report renderer may run.
-APPEARANCE_HASH = "IfqjIpuZCGjeAmvOHn7KmhtiyEhSe/fAz7r42wxTpZk="
+# An existing snapshot may carry the previous fixed script until collection succeeds.
+APPEARANCE_HASHES = (
+    "eAtqB23/zxE4+3kwNPkM5UMH2IY18Ingq9j7OtGRE3I=",
+    "IfqjIpuZCGjeAmvOHn7KmhtiyEhSe/fAz7r42wxTpZk=",
+)
 EVENTS = ("managed_chat_usage", "native_usage")
 EVENT_MARKERS = tuple(f'"{event}"'.encode() for event in EVENTS)
 IDENTIFIERS = ("request_id", "caller", "provider", "upstream_model")
@@ -414,7 +417,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy",
                          "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; "
-                         f"script-src 'sha256-{APPEARANCE_HASH}'")
+                         "script-src " + " ".join(f"'sha256-{digest}'" for digest in APPEARANCE_HASHES))
         self.end_headers()
         if self.command == "GET":
             self.wfile.write(body)

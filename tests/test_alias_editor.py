@@ -2,6 +2,7 @@ import base64
 import importlib.util
 from pathlib import Path
 import re
+import runpy
 import tomllib
 import unittest
 from unittest.mock import patch
@@ -44,6 +45,16 @@ surfaces = { chat = "managed", responses = "raw" }
 
 
 class AliasEditorTest(unittest.TestCase):
+    def test_appearance_settings_match_the_standalone_report(self):
+        root = Path(__file__).resolve().parents[1]
+        report = runpy.run_path(str(root / "scripts/cost-report.py"))
+        self.assertEqual(editor.APPEARANCE_SCRIPT, report["APPEARANCE_SCRIPT"])
+        self.assertEqual(editor.APPEARANCE_CONTROL, report["APPEARANCE_CONTROL"])
+        html = editor.page(CONFIG, "123")
+        self.assertIn('<select name="appearance"><option value="system">System</option>', html)
+        self.assertIn('<select name="background"><option value="original">Original</option>', html)
+        self.assertIn('<option value="fork">Blue fork</option>', html)
+
     def test_key_forms_and_inactive_destinations(self):
         config = CONFIG + """
 [[upstream]]
