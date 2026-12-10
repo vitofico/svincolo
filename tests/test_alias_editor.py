@@ -55,6 +55,7 @@ name = "ollama"
 base_url = "http://localhost:11434"
 """
         html = editor.page(config, "123", states={"openai": "Key rejected"})
+        self.assertIn('<span class="fork-art" aria-hidden="true"></span>', html)
         self.assertIn('type="password"', html)
         self.assertIn('OpenAI API key · Key rejected', html)
         self.assertNotIn("Ollama API key", html)
