@@ -440,7 +440,7 @@ def report_nav(section_links="", actions=""):
 
 def unavailable_html():
     return f"""{report_head("API costs unavailable")}
-<body>{report_nav()}<main><header id="overview" class="title-row"><h1>API costs unavailable</h1></header>
+<body>{report_nav()}<main><header id="overview" class="title-row"><div class="title-lockup"><h1>API costs unavailable</h1></div></header>
 <aside>The collector has yet to produce a report.</aside></main></body></html>"""
 
 
@@ -485,7 +485,7 @@ def write_html(month, groups, malformed, *, period_label=None):
                    f'href="data:text/tab-separated-values;base64,{encoded}"><span aria-hidden="true">↓</span> Export TSV</a>')
     print(f"""{report_head(f"Svincolo · Usage & spend · {month}")}
 <body>{report_nav(sections, export_link)}
-<main><header id="overview" class="title-row"><h1>Usage &amp; spend</h1>
+<main><header id="overview" class="title-row"><div class="title-lockup"><h1>Usage &amp; spend</h1><span class="fork-art" aria-hidden="true"></span></div>
 <div class="period-stamp"><time datetime="{month}">{period}</time><small>UTC</small></div></header>
 <section class="hero" aria-label="Spend and share by API">
 <div class="hero-metric"><div class="label">Estimated spend · USD</div><div class="amount">{usd(total)}</div>

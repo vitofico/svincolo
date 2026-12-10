@@ -81,8 +81,21 @@ body { margin: 0; }
 .top-inner { min-height: 70px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; }
 .brand { display: inline-flex; align-items: center; gap: .55rem; font-weight: 680; text-decoration: none; }
 .brand img { width: 30px; height: 30px; }
+.fork-art { position: relative; flex: 0 0 clamp(4.5rem, 16vw, 14rem); aspect-ratio: 3.3; pointer-events: none; }
+.fork-art::before, .fork-art::after { content: ""; position: absolute; inset: 0; }
+.fork-art::before {
+  background: light-dark(#1a4b77, #2c608f);
+  clip-path: polygon(51% 30%, 100% 70%, 100% 100%, 94% 100%, 49% 43%);
+}
+.fork-art::after {
+  background: light-dark(#28659a, #4d94cf);
+  clip-path: polygon(47% 0, 58% 0, 57% 9%, 56% 18%, 55% 27%, 53.5% 36%,
+    51.6% 44%, 49% 52%, 46% 58%, 42% 65%, 34% 81%, 25% 100%, 0 100%,
+    11% 85%, 22% 70%, 33% 53%, 38% 44%, 41% 37%, 43% 30%, 45% 21%, 46% 11%);
+}
 .appearance:not([hidden]) { display: flex; align-items: center; gap: .4rem; color: var(--muted); font-size: .82rem; }
 main { padding: 1.65rem 0 4rem; }
+.title-lockup { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
 h1 { margin: 0; font-size: clamp(2.1rem, 6vw, 3rem); line-height: 1.15; letter-spacing: -.055em; }
 h2 { font-size: 1.15rem; margin: 0; }
 h3 { margin: .2rem 0; }
@@ -378,7 +391,7 @@ def page(text, revision, notice="", states=None):
 <body><header class="top"><div class="top-inner">
 <a class="brand" href="{escape(os.environ.get('DASHBOARD_URL', '/'), quote=True)}"><img src="favicon.ico?v=2" alt="">Svincolo dashboard</a>
 {APPEARANCE_CONTROL}</div></header>
-<main><h1>Model aliases</h1>{nav}
+<main><header class="title-lockup"><h1>Model aliases</h1><span class="fork-art" aria-hidden="true"></span></header>{nav}
 <p>New aliases appear in Spunto. Saving a shared alias changes its destination for every app listed.</p>
 {('<p role="status">'+escape(notice)+'</p>') if notice else ''}
 <section><h2>Create an alias</h2><form method="post">{fields("create")}<input aria-label="Alias name" name="name" placeholder="Alias name" pattern="[a-z][a-z0-9_\-]{{0,62}}" required maxlength="63">{select()}<button>Create alias</button></form></section>
