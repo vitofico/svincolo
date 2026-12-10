@@ -29,28 +29,38 @@ MANAGED = {"structured_modes", "validation_retries", "default_max_tokens"}
 
 # The cost report ships separately. Keep its browser preference in sync.
 APPEARANCE_SCRIPT = """(() => {
-  const key = "svincolo-appearance";
-  const apply = value => {
-    document.documentElement.dataset.appearance =
-      value === "light" || value === "dark" ? value : "system";
+  const choices = {
+    appearance: ["system", "light", "dark"],
+    background: ["original", "fork"],
   };
-  try { apply(localStorage.getItem(key)); } catch {}
+  const state = document.documentElement.dataset;
+  const apply = (name, value) => {
+    state[name] = choices[name].includes(value) ? value : choices[name][0];
+  };
+  const read = key => {
+    try { return localStorage.getItem(key); } catch { return null; }
+  };
+  for (const name of Object.keys(choices))
+    apply(name, read("svincolo-" + name));
   document.addEventListener("DOMContentLoaded", () => {
     const picker = document.querySelector(".appearance");
-    const select = picker.querySelector("select");
-    select.value = document.documentElement.dataset.appearance || "system";
-    select.addEventListener("change", () => {
-      apply(select.value);
-      try { localStorage.setItem(key, select.value); } catch {}
-    });
+    for (const select of picker.querySelectorAll("select")) {
+      const name = select.name;
+      select.value = state[name];
+      select.addEventListener("change", () => {
+        apply(name, select.value);
+        try { localStorage.setItem("svincolo-" + name, select.value); } catch {}
+      });
+    }
     picker.hidden = false;
   });
 })();"""
 APPEARANCE_HASH = base64.b64encode(hashlib.sha256(APPEARANCE_SCRIPT.encode()).digest()).decode()
 
-APPEARANCE_CONTROL = """<label class="appearance" hidden>Appearance <select>
-<option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option>
-</select></label>"""
+APPEARANCE_CONTROL = """<div class="appearance" hidden>
+<label>Appearance <select name="appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+<label>Background <select name="background"><option value="original">Original</option><option value="fork">Blue fork</option></select></label>
+</div>"""
 
 EDITOR_CSS = """
 :root {
@@ -75,13 +85,14 @@ EDITOR_CSS = """
 :root[data-appearance="light"] { color-scheme: light; }
 :root[data-appearance="dark"] { color-scheme: dark; }
 * { box-sizing: border-box; }
-body { margin: 0; }
+body { margin: 0; isolation: isolate; }
 .top { background: var(--surface); border-bottom: 1px solid var(--line); }
 .top-inner, main { width: min(52rem, 100% - 2rem); margin: auto; }
 .top-inner { min-height: 70px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; }
 .brand { display: inline-flex; align-items: center; gap: .55rem; font-weight: 680; text-decoration: none; }
 .brand img { width: 30px; height: 30px; }
-.fork-art { position: relative; flex: 0 0 clamp(4.5rem, 16vw, 14rem); aspect-ratio: 3.3; pointer-events: none; }
+.fork-art { display: none; position: relative; flex: 0 0 clamp(4.5rem, 16vw, 14rem); aspect-ratio: 3.3; pointer-events: none; }
+:root[data-background="fork"] .fork-art { display: block; }
 .fork-art::before, .fork-art::after { content: ""; position: absolute; inset: 0; }
 .fork-art::before {
   background: light-dark(#1a4b77, #2c608f);
@@ -93,7 +104,29 @@ body { margin: 0; }
     51.6% 44%, 49% 52%, 46% 58%, 42% 65%, 34% 81%, 25% 100%, 0 100%,
     11% 85%, 22% 70%, 33% 53%, 38% 44%, 41% 37%, 43% 30%, 45% 21%, 46% 11%);
 }
-.appearance:not([hidden]) { display: flex; align-items: center; gap: .4rem; color: var(--muted); font-size: .82rem; }
+/* The route continues in the gutter, with a quieter impression than the title crop. */
+:root[data-background="fork"] body::before,
+:root[data-background="fork"] body::after {
+  content: "";
+  position: fixed;
+  z-index: -1;
+  inset: 5rem max(0px, calc(50% - 33.5rem)) 0 auto;
+  width: clamp(2.5rem, calc((100vw - 52rem) / 2), 7.5rem);
+  pointer-events: none;
+  opacity: .25;
+}
+:root[data-background="fork"] body::before {
+  background: light-dark(#1a4b77, #2c608f);
+  clip-path: polygon(39% 51%, 100% 58%, 100% 64%, 34% 55%);
+}
+:root[data-background="fork"] body::after {
+  background: light-dark(#28659a, #4d94cf);
+  clip-path: polygon(100% 2%, 100% 20%, 87% 30%, 64% 38%, 42% 46%, 34% 54%,
+    36% 63%, 56% 73%, 86% 85%, 100% 92%, 100% 100%, 76% 93%, 43% 82%,
+    17% 72%, 10% 62%, 14% 51%, 29% 42%, 55% 33%, 77% 25%, 94% 16%);
+}
+.appearance:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; color: var(--muted); font-size: .82rem; }
+.appearance label { display: flex; align-items: center; gap: .4rem; }
 main { padding: 1.65rem 0 4rem; }
 .title-lockup { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
 h1 { margin: 0; font-size: clamp(2.1rem, 6vw, 3rem); line-height: 1.15; letter-spacing: -.055em; }
@@ -103,14 +136,15 @@ p { margin: .35rem 0 .8rem; color: var(--muted); }
 a { color: var(--accent); text-underline-offset: .15em; }
 nav { display: flex; flex-wrap: wrap; gap: .5rem 1rem; margin: .7rem 0; font-size: .88rem; font-weight: 600; }
 section { padding: 1.18rem; background: var(--surface); border: 1px solid var(--line); border-radius: .75rem; margin-top: .8rem; }
-.route { border-inline-start: 3px solid var(--accent); }
-.route h2 { color: var(--accent); }
+:root:not([data-background="fork"]) section { padding: 1.25rem; border-radius: .6rem; margin-top: 1rem; }
+:root[data-background="fork"] .route { border-inline-start: 3px solid var(--accent); }
+:root[data-background="fork"] .route h2 { color: var(--accent); }
 form { display: flex; gap: .55rem; flex-wrap: wrap; align-items: end; margin-top: .55rem; }
 form label { display: grid; gap: .2rem; min-width: 0; max-width: 100%; }
 select, input, button { font: inherit; padding: .5rem .65rem; border-radius: .42rem; border: 1px solid var(--control); max-width: 100%; color: var(--ink); background: var(--surface); }
 form :is(select, input, button) { min-height: 2.6rem; }
 input::placeholder { color: var(--muted); opacity: 1; }
-select[name=model] { background-color: var(--accent-surface); }
+:root[data-background="fork"] select[name=model] { background-color: var(--accent-surface); }
 button { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); cursor: pointer; font-weight: 600; }
 button:hover { text-decoration: underline; }
 :where(a, summary, select, input, button):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
@@ -123,7 +157,10 @@ details button { color: var(--error); background: var(--surface); border-color: 
 .key-pending { color: var(--warning); }
 .key-rejected { color: var(--error); }
 footer { margin-top: 1.4rem; font-size: .85rem; }
-@media (max-width: 350px) { .top-inner { padding: .55rem 0; } }
+@media (max-width: 700px) {
+  :root[data-background="fork"] body::before, :root[data-background="fork"] body::after {width: 28px;}
+}
+@media (max-width: 540px) { .top-inner { padding: .55rem 0; } }
 """
 
 

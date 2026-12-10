@@ -400,27 +400,37 @@ API_COLORS = {
 
 # The alias editor is deployed independently. Keep its browser preference in sync.
 APPEARANCE_SCRIPT = """(() => {
-  const key = "svincolo-appearance";
-  const apply = value => {
-    document.documentElement.dataset.appearance =
-      value === "light" || value === "dark" ? value : "system";
+  const choices = {
+    appearance: ["system", "light", "dark"],
+    background: ["original", "fork"],
   };
-  try { apply(localStorage.getItem(key)); } catch {}
+  const state = document.documentElement.dataset;
+  const apply = (name, value) => {
+    state[name] = choices[name].includes(value) ? value : choices[name][0];
+  };
+  const read = key => {
+    try { return localStorage.getItem(key); } catch { return null; }
+  };
+  for (const name of Object.keys(choices))
+    apply(name, read("svincolo-" + name));
   document.addEventListener("DOMContentLoaded", () => {
     const picker = document.querySelector(".appearance");
-    const select = picker.querySelector("select");
-    select.value = document.documentElement.dataset.appearance || "system";
-    select.addEventListener("change", () => {
-      apply(select.value);
-      try { localStorage.setItem(key, select.value); } catch {}
-    });
+    for (const select of picker.querySelectorAll("select")) {
+      const name = select.name;
+      select.value = state[name];
+      select.addEventListener("change", () => {
+        apply(name, select.value);
+        try { localStorage.setItem("svincolo-" + name, select.value); } catch {}
+      });
+    }
     picker.hidden = false;
   });
 })();"""
 
-APPEARANCE_CONTROL = """<label class="appearance" hidden>Appearance <select>
-<option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option>
-</select></label>"""
+APPEARANCE_CONTROL = """<div class="appearance" hidden>
+<label>Appearance <select name="appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+<label>Background <select name="background"><option value="original">Original</option><option value="fork">Blue fork</option></select></label>
+</div>"""
 
 
 def report_head(title):
