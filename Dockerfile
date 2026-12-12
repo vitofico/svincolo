@@ -5,6 +5,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+ARG SVINCOLO_REVISION=unknown
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
     target="$(rustc --print host-tuple)" \

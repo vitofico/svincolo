@@ -1,0 +1,83 @@
+# Synthetic configuration. Replace all example keys before sharing the listener.
+version = 1
+
+[server]
+listen = "127.0.0.1:8080"
+local_only = true
+drain_delay_s = 0
+grace_s = 3
+
+[[upstream]]
+name = "mock"
+kind = "openai_compatible"
+base_url = "http://127.0.0.1:11435/v1"
+
+[[route]]
+name = "writing"
+upstream = "mock"
+upstream_model = "writing-v1"
+locality = "local"
+surfaces = { chat = "raw" }
+
+[[route]]
+name = "agent"
+upstream = "mock"
+upstream_model = "agent-v1"
+locality = "local"
+surfaces = { responses = "raw" }
+
+[[route]]
+name = "search"
+upstream = "mock"
+upstream_model = "search-v1"
+locality = "local"
+surfaces = { embeddings = "raw" }
+
+[[route]]
+name = "voice"
+upstream = "mock"
+upstream_model = "voice-v1"
+locality = "local"
+surfaces = { transcriptions = "raw" }
+
+[[route]]
+name = "cover"
+upstream = "mock"
+upstream_model = "cover-v1"
+locality = "local"
+surfaces = { images = "raw" }
+
+[[route]]
+name = "vision"
+upstream = "mock"
+upstream_model = "vision-v1"
+locality = "local"
+surfaces = { chat = "raw" }
+
+[[route]]
+name = "legacy"
+upstream = "mock"
+upstream_model = "legacy-v1"
+locality = "local"
+surfaces = { chat = "raw" }
+discover = false
+
+[[caller]]
+name = "quinio"
+key_file = "quinio.key"
+routes = ["writing", "cover", "legacy"]
+
+[[caller]]
+name = "spunto"
+key_file = "spunto.key"
+routes = ["writing", "search", "voice"]
+
+[[caller]]
+name = "usuals"
+key_file = "usuals.key"
+routes = ["vision"]
+
+[[caller]]
+name = "accapo"
+key_file = "accapo.key"
+routes = ["agent", "search", "cover"]

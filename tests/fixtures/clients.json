@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "scenarios": {
+    "success": {
+      "chat/completions": {"id":"chatcmpl-demo","object":"chat.completion","created":1,"model":"writing-v1","choices":[{"index":0,"message":{"role":"assistant","content":"{\"items\":[]}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16}},
+      "responses": {"id":"resp-demo","object":"response","status":"completed","model":"agent-v1","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"synthetic"}]}],"usage":{"input_tokens":8,"output_tokens":1,"total_tokens":9}},
+      "messages": {"id":"msg-demo","model":"dual-v1","type":"message","role":"assistant","content":[{"type":"text","text":"synthetic"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":1}},
+      "embeddings": {"object":"list","model":"search-v1","data":[{"index":1,"object":"embedding","embedding":[0,1]},{"index":0,"object":"embedding","embedding":[1,0]}],"usage":{"prompt_tokens":10,"total_tokens":10}},
+      "audio/transcriptions": {"text":"Synthetic transcript","usage":{"type":"duration","seconds":1}},
+      "images/generations": {"created":1,"data":[{"b64_json":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}]}
+    },
+    "format-refusal": {"error":{"message":"Schema not supported","type":"invalid_request_error","param":"response_format"}},
+    "url-only": {"created":1,"data":[{"url":"https://example.invalid/synthetic.png"}]},
+    "late-error": ["event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"started\"}\n\n","event: error\ndata: {\"type\":\"error\",\"message\":\"synthetic stream error\"}\n\n"],
+    "no-usage": {"object":"list","data":[]},
+    "cap": {"type":"error","error":{"type":"billing_error","code":"spend_cap_reached","message":"Synthetic cap reached.","param":null},"request_id":"synthetic"},
+    "timeout": {"error":{"message":"Synthetic upstream timeout","type":"timeout_error"}},
+    "repin": {"old":"search-v1","new":"search-v2"}
+  }
+}

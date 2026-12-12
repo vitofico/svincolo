@@ -1,12 +1,12 @@
+mod support;
 use std::{
     collections::VecDeque,
     fs,
-    io::{BufRead, BufReader},
     net::Ipv4Addr,
-    process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     time::Duration,
 };
+use support::{Gateway, WAIT};
 
 use axum::{
     Router,
@@ -21,11 +21,9 @@ use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
     sync::{Notify, mpsc, oneshot},
-    task::JoinHandle,
     time::timeout,
 };
 
-const WAIT: Duration = Duration::from_secs(5);
 const CALLER_KEY: &str = "svincolo_test_caller";
 const PROVIDER_KEY: &str = "synthetic_anthropic_key";
 const MESSAGES: &str = "/v1/messages";
@@ -113,21 +111,13 @@ async fn provider(State(mock): State<Arc<Mock>>, request: Request) -> Response {
 }
 
 struct Fixture {
-    router: Child,
-    mock: JoinHandle<()>,
+    gateway: Gateway,
     calls: mpsc::UnboundedReceiver<Seen>,
-    client: reqwest::Client,
-    base_url: String,
-    directory: tempfile::TempDir,
 }
 
 impl Fixture {
     fn events(&self, kind: &str) -> Vec<Value> {
-        let log = fs::read_to_string(self.directory.path().join("router.log")).unwrap();
-        log.lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|event| event["event"] == kind)
-            .collect()
+        self.gateway.events(kind)
     }
 
     async fn start(reply: Reply, version: Option<&str>) -> Self {
@@ -135,7 +125,6 @@ impl Fixture {
     }
 
     async fn start_with_rate(reply: Reply, version: Option<&str>, rate: &str) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let upstream_addr = upstream.local_addr().unwrap();
         let (calls_tx, calls) = mpsc::unbounded_channel();
@@ -146,20 +135,13 @@ impl Fixture {
         let mock = tokio::spawn(async { axum::serve(upstream, app).await.unwrap() });
 
         let directory = tempfile::tempdir().unwrap();
-        let config = directory.path().join("svincolo.toml");
         fs::write(directory.path().join("caller.key"), CALLER_KEY).unwrap();
         fs::write(directory.path().join("provider.key"), PROVIDER_KEY).unwrap();
         let version = version.map_or_else(String::new, |version| {
             format!("anthropic_version = {version:?}")
         });
-        fs::write(
-            &config,
-            format!(
-                r#"version = 1
-
-[server]
-listen = "127.0.0.1:0"
-discover_by_default = false
+        let settings = format!(
+            r#"discover_by_default = false
 
 [[upstream]]
 name = "claude"
@@ -246,52 +228,17 @@ name = "test"
 key_file = "caller.key"
 routes = ["claude-test", "chat-test", "claude-managed", "openai-managed", "ollama-managed", "ollama-native"]
 "#
-            ),
-        )
-        .unwrap();
-        let router = Command::new(env!("CARGO_BIN_EXE_svincolo"))
-            .args(["serve", "--config"])
-            .arg(config)
-            .stdout(fs::File::create(directory.path().join("router.log")).unwrap())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut fixture = Self {
-            router,
-            mock,
+        );
+        Self {
+            gateway: Gateway::start(directory, settings, mock).await,
             calls,
-            client: reqwest::Client::builder()
-                .no_proxy()
-                .timeout(WAIT)
-                .build()
-                .unwrap(),
-            base_url: String::new(),
-            directory,
-        };
-
-        let stderr = fixture.router.stderr.take().unwrap();
-        let line = timeout(
-            WAIT,
-            tokio::task::spawn_blocking(move || {
-                let mut line = String::new();
-                BufReader::new(stderr).read_line(&mut line).unwrap();
-                line
-            }),
-        )
-        .await
-        .expect("Svincolo did not report its listener")
-        .unwrap();
-        let address = line
-            .trim()
-            .strip_prefix("svincolo: listening on ")
-            .unwrap_or_else(|| panic!("Svincolo startup failed: {line}"));
-        fixture.base_url = format!("http://{address}");
-        fixture
+        }
     }
 
     fn post(&self, path: &str) -> reqwest::RequestBuilder {
-        self.client
-            .post(format!("{}{path}", self.base_url))
+        self.gateway
+            .client
+            .post(format!("{}{path}", self.gateway.base_url))
             .header("content-type", "application/json")
     }
 
@@ -304,14 +251,6 @@ routes = ["claude-test", "chat-test", "claude-managed", "openai-managed", "ollam
 
     fn no_more_calls(&mut self) {
         assert_eq!(self.calls.len(), 0, "unexpected upstream request");
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = self.router.kill();
-        let _ = self.router.wait();
-        self.mock.abort();
     }
 }
 
@@ -491,8 +430,12 @@ async fn embedding_and_transcription_cost_units_follow_native_responses() {
     upload.extend(b"\r\n--abc--\r\n");
     for expected in [transcript, json!({"text":"private transcript"})] {
         let answer = fixture
+            .gateway
             .client
-            .post(format!("{}/v1/audio/transcriptions", fixture.base_url))
+            .post(format!(
+                "{}/v1/audio/transcriptions",
+                fixture.gateway.base_url
+            ))
             .bearer_auth(CALLER_KEY)
             .header("content-type", "multipart/form-data; boundary=abc")
             .body(upload.clone())
@@ -938,8 +881,9 @@ async fn managed_catalog_pins_match_dispatch_on_each_wire_surface() {
 
     let catalog = |path| {
         fixture
+            .gateway
             .client
-            .get(format!("{}{path}", fixture.base_url))
+            .get(format!("{}{path}", fixture.gateway.base_url))
             .bearer_auth(CALLER_KEY)
     };
     let chat = catalog("/v1/models").send().await.unwrap();

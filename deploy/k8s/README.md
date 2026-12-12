@@ -38,3 +38,17 @@ kubectl -n svincolo port-forward service/svincolo 18080:8080
 Use the forwarded port for health and caller-authentication checks. Add
 cluster-specific allow policies for DNS and the selected upstream before
 testing a model request. Keep those policies with the deployment configuration.
+
+## Checked canary profile
+
+Start with [svincolo.toml](svincolo.toml). Replace the local model address and
+pin, and supply `canary.key` from your deployment inputs. Check the actual
+mounted directory with `svincolo check --config /run/svincolo/svincolo.toml`.
+Before making a deployment run `python3 scripts/check-canary.py` from the
+repository root, optionally passing a candidate TOML path.
+
+The example reserves five seconds for connection draining and thirty for
+active work, leaving five seconds of the 40-second pod grace period.
+The sizing check keeps the buffer budget within a quarter of pod memory
+and allocates at least 24 MiB of pod capacity per active slot. These are
+conservative example checks. Measure actual memory for your workload.

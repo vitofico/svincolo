@@ -1,0 +1,27 @@
+version = 1
+[server]
+listen = "0.0.0.0:8080"
+local_only = true
+max_in_flight = 8
+max_body_bytes = 8388608
+max_buffered_bytes = 33554432
+drain_delay_s = 5
+grace_s = 30
+
+[[upstream]]
+name = "local"
+kind = "ollama"
+base_url = "http://ollama.svincolo.svc.cluster.local:11434/v1"
+
+[[route]]
+name = "low"
+upstream = "local"
+upstream_model = "llama3.2:3b"
+locality = "local"
+surfaces = { chat = "raw" }
+
+[[caller]]
+name = "canary"
+key_file = "canary.key"
+routes = ["low"]
+max_concurrent = 4

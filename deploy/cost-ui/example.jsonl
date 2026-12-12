@@ -1,0 +1,1 @@
+{"event":"native_usage","request_id":"example-001","timestamp_s":1793491200,"caller":"quinio","provider":"mock","upstream_model":"writing-v1","surface":"chat","attempts":1,"known_attempts":1,"input_tokens":100,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":50}

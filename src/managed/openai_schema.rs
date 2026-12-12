@@ -115,3 +115,57 @@ pub(super) fn restore_optional(schema: &Value, instance: &mut Value) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nested_optional_fields_survive_generated_roundtrips() {
+        for n in 0..500 {
+            let name = format!("optional_{n}");
+            let required = if n % 2 == 0 {
+                json!(["present"])
+            } else {
+                json!(["present", "explicit"])
+            };
+            let child = json!({"type":"object","additionalProperties":false,
+                "properties":{
+                    (name.clone()):{"type":"integer","enum":[n,n+1]},
+                    "explicit":{"type":["string","null"]},
+                    "present":{"type":"boolean"}
+                },"required":required});
+            let original = json!({"type":"object","additionalProperties":false,
+                "properties":{"list":{"type":"array","items":child}}});
+            let opt = if n % 3 == 0 { json!(n) } else { Value::Null };
+            let explicit = if n % 5 == 1 {
+                json!("value")
+            } else {
+                Value::Null
+            };
+            let mut answer =
+                json!({"list":[{"present":true,"explicit":explicit,(name.clone()):opt}]});
+            let rewritten = strict(&original).expect("supported subset");
+            assert!(
+                jsonschema::options()
+                    .offline()
+                    .build(&rewritten)
+                    .unwrap()
+                    .is_valid(&answer)
+            );
+            restore_optional(&original, &mut answer);
+            assert!(
+                jsonschema::options()
+                    .offline()
+                    .build(&original)
+                    .unwrap()
+                    .is_valid(&answer)
+            );
+            let row = &answer["list"][0];
+            assert_eq!(row.get("explicit"), Some(&explicit));
+            assert_eq!(row.get(&name), (!opt.is_null()).then_some(&opt));
+        }
+        assert!(
+            strict(&json!({"type":"object","properties":{},"additionalProperties":true})).is_none()
+        );
+    }
+}

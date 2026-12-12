@@ -24,6 +24,9 @@ pub struct Capacity {
 }
 
 impl Capacity {
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
     pub fn available(&self, limit: usize) -> bool {
         self.used.load(Ordering::Relaxed) < limit
     }
@@ -177,6 +180,9 @@ pub async fn reload(
     current: &watch::Sender<Arc<Snapshot>>,
     mut signal: ReloadSignal,
 ) {
+    let mut status = crate::telemetry::ReloadStatus::new();
+    let mut generation = current.borrow().generation;
+    status.record(&path, &inputs, generation, None).await;
     let interval = Duration::from_secs(10);
     let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -187,20 +193,25 @@ pub async fn reload(
             () = signal.recv() => {},
         }
         let files = Arc::clone(&inputs);
-        let path = path.clone();
-        let candidate = tokio::task::spawn_blocking(move || {
-            if files.changed() {
-                Config::load_snapshot(&path).map(Some)
+        let candidate_path = path.clone();
+        let (candidate, digest) = tokio::task::spawn_blocking(move || {
+            let mut attempted = None;
+            let result = if files.changed() {
+                Config::load_candidate(&candidate_path, &mut attempted).map(Some)
             } else {
                 Ok(None)
-            }
+            };
+            (result, attempted)
         })
         .await
-        .unwrap_or_else(|_| Err("configuration reader failed".into()));
+        .unwrap_or_else(|_| (Err("configuration reader failed".into()), None));
         let previous = Arc::clone(&current.borrow());
         let (next, loaded) = match candidate {
             Ok(Some((config, files))) if config.listen == previous.config.listen => (config, files),
             Ok(None) => {
+                if status.rejected() {
+                    status.record(&path, &inputs, generation, None).await;
+                }
                 last_error = None;
                 continue;
             }
@@ -209,6 +220,9 @@ pub async fn reload(
                     Err(error) => error,
                     _ => "server.listen changes require restart".into(),
                 };
+                status
+                    .record(&path, &inputs, generation, Some((&error, digest)))
+                    .await;
                 if last_error.as_ref() != Some(&error) {
                     eprintln!("svincolo: configuration reload rejected: {error}");
                     last_error = Some(error);
@@ -226,6 +240,8 @@ pub async fn reload(
         }
         current.send_replace(admission.snapshot(next, cloud));
         inputs = Arc::new(loaded);
+        generation = current.borrow().generation;
+        status.record(&path, &inputs, generation, None).await;
         last_error = None;
         eprintln!("svincolo: configuration reloaded");
     }

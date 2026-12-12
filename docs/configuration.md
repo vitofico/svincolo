@@ -6,11 +6,28 @@ Start with the [README](../README.md) for a runnable local example.
 
 To authenticate callers, add a `[[caller]]` with `name`, `key_file` and an
 explicit list of permitted `routes`. Put one caller token per line in the file.
+Omitting `routes` grants all configured routes, including future additions.
+Use `routes = ["*"]` for explicit all-route intent across old and new builds.
+An empty list or a wildcard mixed with names is invalid. Inspect each effective
+grant with [the offline matrix](catalog-and-planning.md).
 Clients can present it as a bearer token or an `x-api-key`. Configure provider
 credentials separately using `key_file` or `key_env` on the upstream. Relative
 key-file paths resolve from the config directory.
 
-For installations using the Kubernetes operator editor, open **Provider API keys** to add or rotate credentials for the configured OpenAI and Anthropic upstreams. The editor stages the candidate in the router Secret. The catalog worker verifies it with the provider’s model-list endpoint before promotion. If verification fails, it keeps the existing key. Reopen the editor to check the current provider status. Local Ollama can serve models without a provider key.
+The optional Kubernetes editor disables provider key staging by default.
+Set `ALIAS_VERIFIER_ENABLED=1` on the editor only after installing the
+separate catalog worker. In **Provider API keys**, submit a candidate
+for an OpenAI or Anthropic upstream. The worker checks it with the provider’s
+model-list endpoint before promoting it in the router Secret. On rejection
+the existing key stays active. Reopen the editor to check provider status.
+Local Ollama can serve models without a provider key.
+
+Mount the same version of `spend.py` beside `editor.py` and `collector.py`.
+Optionally, set `ALIAS_WORKER_STATUS_FILE` on the editor to a file containing
+the worker’s last check time in Unix seconds. Set `SVINCOLO_STATUS_FILE`
+on both router and editor to a shared status file written by the router,
+read-only on the editor. Each file describes a single reporting process.
+Without status reporting, confirm reloads in the router log.
 
 ## Native Anthropic Messages
 
@@ -57,7 +74,7 @@ surfaces = { chat = "raw" }
 discover = true
 
 [[route]]
-name = "middle"
+name = "medium"
 upstream = "local-models"
 upstream_model = "llama3.2:3b"
 locality = "local"
@@ -78,7 +95,9 @@ key_file = "example-app.key"
 routes = ["low", "high"]
 ```
 
-Each tier has its own upstream, model ID, and supported API surfaces. Use
+The core accepts arbitrary valid route names. The optional editor reserves
+`low`, `medium` and `high` for managed family selection. Existing custom
+names require no migration. Each tier has its own upstream, model ID, and supported API surfaces. Use
 immutable provider snapshot IDs where available. To offer only selected model
 families, review provider model IDs and update the pins and visible routes in
 your config. If a client switches tiers on one API, configure every tier it
@@ -98,7 +117,11 @@ locality, including `x-svincolo-require-locality: local`. If you omit
 remove it or revoke the caller's permission. The catalog reads local
 configuration and contacts no provider.
 It lists up to 128 eligible routes in ID order and marks a truncated list
-with `svincolo.partial`.
+with `svincolo.partial`. Use `limit` and `after_id` for the next page, taking
+the cursor from `svincolo.next_after_id`. Anthropic-style lists also report
+`has_more`. Confirm that older clients handle continuation before expanding
+their eligible set beyond 128. Append `/<id>` to either models path to
+retrieve one visible model.
 
 Catalog entries include the resolved model, provider, locality and a
 `route_revision`. That revision is also returned as
@@ -160,11 +183,10 @@ variations are not routed. A request with `"stream": true` or a nonzero
 `partial_images` returns 400 `streaming_unsupported` before the provider is
 contacted.
 
-Spending caps count only priced usage. An image request is logged with unknown
-usage, and does not count toward a cap, when its answer carries no token
-usage. That happens with models billed per image, when the caller disconnects
-before the answer completes, and when the router has no observation memory
-to spare. Check the cost report's unknown usage count for these requests.
+Spending caps count only priced usage. A complete image response may have
+token counts or an observed delivery count for a matching flat rate.
+If the client disconnects early or the gateway runs out of observation
+memory, check the cost report for unknown measurements and missing prices.
 
 ## Managed chat
 
@@ -307,5 +329,76 @@ the pinned model. Pod and node capacity require separate measurements.
 
 Manually dispatch `Verify Svincolo` on `main` to retain the checked binaries,
 OCI archives, image SBOMs, provenance and checksums for review. Manual runs
-also check full TLS capacity with both upstream protocols. The workflow
-uses read-only repository permissions and has no registry credentials.
+also check full TLS capacity with both upstream protocols. The verification jobs use read-only repository permissions. Only the
+separate release job on successful pushes to main publishes artifacts.
+
+## Four applications with a synthetic upstream
+
+The [complete example](../deploy/examples/four-apps/svincolo.toml) has four
+distinct demonstration keys, seven pinned routes and no external destinations.
+Run the mock and router from the repository root in separate terminals.
+
+```sh
+python3 scripts/mock-clients.py --port 11435
+```
+
+```sh
+svincolo check --config deploy/examples/four-apps/svincolo.toml
+svincolo matrix --config deploy/examples/four-apps/svincolo.toml
+svincolo serve --config deploy/examples/four-apps/svincolo.toml
+```
+
+| App | Visible aliases | Example behavior |
+| --- | --- | --- |
+| Quinio | writing, cover | Can also call the hidden legacy alias |
+| Spunto | writing, search, voice | Can chat, embed a batch and send multipart audio |
+| Usuals | vision | Sends image **input** to raw chat, never the generation endpoint |
+| Accapo | agent, search, cover | Raw Responses, local vectors and image generation use separate pins |
+
+Merge new route grants into the existing caller list. Each caller name is
+unique. Verify that `example-usuals` receives 403 on `writing`. To exercise
+repinning, capture the `search` revision, change `search-v1` to `search-v2`
+in a private copy and reload. The stale expected revision should receive 409
+before the model request reaches the mock. See the [client kit](tools.md)
+for repeatable scenarios.
+
+### Responses and embeddings
+
+The two relevant route declarations from the example are below. The base URL
+ends in `/v1`. Supply a model name and omit the prefix from the API path on
+the configured upstream.
+
+```toml
+[[route]]
+name = "agent"
+upstream = "mock"
+upstream_model = "agent-v1"
+locality = "local"
+surfaces = { responses = "raw" }
+
+[[route]]
+name = "search"
+upstream = "mock"
+upstream_model = "search-v1"
+locality = "local"
+surfaces = { embeddings = "raw" }
+```
+
+```sh
+curl -NfsS http://127.0.0.1:8080/v1/responses \
+  -H 'Authorization: Bearer example-accapo' -H 'Content-Type: application/json' \
+  -d '{"model":"agent","input":"Hello","stream":true}'
+
+curl -fsS http://127.0.0.1:8080/v1/embeddings \
+  -H 'Authorization: Bearer example-accapo' -H 'Content-Type: application/json' \
+  -H 'x-svincolo-require-locality: local' \
+  -d '{"model":"search","input":["first","second"]}'
+```
+
+The gateway forwards the provider response as received. The mock ends the
+Responses stream with `response.completed` and includes final usage. The client owns conversation history
+unless the selected backend supports stored responses. For embeddings,
+reorder `data` by `index` and verify every input received one vector. In
+router stdout expect a `native_usage` row with the matching `surface` and
+resolved model. An interrupted stream without terminal usage is unknown.
+The gateway never synthesizes provider token counts.

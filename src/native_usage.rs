@@ -1,5 +1,9 @@
+mod sse;
+mod trim;
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use sse::Events;
+use trim::{LongStringTrimmer, VectorTrimmer};
 
 use crate::config::Surface;
 
@@ -7,7 +11,36 @@ use crate::config::Surface;
 // its event's data, each capped independently.
 pub const MAX_BUFFER_BYTES: usize = 512 * 1024;
 
-type Tokens = [u64; 4];
+/// Billing uses mutually exclusive categories, unlike provider wire totals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Tokens {
+    pub input_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+impl Tokens {
+    fn text(input_tokens: u64, output_tokens: u64) -> Self {
+        Self {
+            input_tokens,
+            output_tokens,
+            ..Self::default()
+        }
+    }
+
+    pub fn add(&mut self, other: Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.cache_read_input_tokens = self
+            .cache_read_input_tokens
+            .saturating_add(other.cache_read_input_tokens);
+        self.cache_creation_input_tokens = self
+            .cache_creation_input_tokens
+            .saturating_add(other.cache_creation_input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Units {
@@ -16,6 +49,22 @@ pub struct Units {
     pub audio_duration_ms: Option<u64>,
     pub image_input_tokens: Option<u64>,
     pub image_output_tokens: Option<u64>,
+    pub cache_creation: Option<CacheCreation>,
+    pub service_tier: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub struct CacheCreation {
+    pub ephemeral_5m_input_tokens: u64,
+    pub ephemeral_1h_input_tokens: u64,
+}
+
+impl CacheCreation {
+    fn matches(self, total: u64) -> bool {
+        self.ephemeral_5m_input_tokens
+            .checked_add(self.ephemeral_1h_input_tokens)
+            == Some(total)
+    }
 }
 
 impl From<Tokens> for Units {
@@ -27,6 +76,26 @@ impl From<Tokens> for Units {
     }
 }
 
+#[cfg(test)]
+impl From<[u64; 4]> for Units {
+    fn from(
+        [
+            input_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
+            output_tokens,
+        ]: [u64; 4],
+    ) -> Self {
+        Tokens {
+            input_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
+            output_tokens,
+        }
+        .into()
+    }
+}
+
 pub struct NativeUsage {
     surface: Surface,
     body: Body,
@@ -34,18 +103,19 @@ pub struct NativeUsage {
 
 enum Body {
     Ignore,
-    Json(Vec<u8>),
+    Json(Vec<u8>, usize),
+    Embeddings(Vec<u8>, VectorTrimmer),
     // Image answers carry megabytes of base64, so long strings are cut short.
     Images(Vec<u8>, LongStringTrimmer),
-    Events(Events),
+    Events(Box<Events>),
 }
 
 impl NativeUsage {
     pub fn new(surface: Surface, content_type: &str) -> Self {
         let media_type = content_type.split(';').next().unwrap_or_default().trim();
         let json = media_type.eq_ignore_ascii_case("application/json");
-        let body = if surface == Surface::Chat {
-            Body::Ignore
+        let body = if surface == Surface::Embeddings && json {
+            Body::Embeddings(Vec::new(), VectorTrimmer::default())
         } else if surface == Surface::Images {
             if json {
                 Body::Images(Vec::new(), LongStringTrimmer::default())
@@ -53,30 +123,45 @@ impl NativeUsage {
                 Body::Ignore
             }
         } else if json {
-            Body::Json(Vec::new())
+            Body::Json(Vec::new(), MAX_BUFFER_BYTES)
         } else if surface != Surface::Embeddings
             && media_type.eq_ignore_ascii_case("text/event-stream")
         {
-            Body::Events(Events::default())
+            Body::Events(Box::default())
         } else {
             Body::Ignore
         };
         Self { surface, body }
     }
 
+    pub fn reservation(&mut self, length: Option<u64>) -> Option<usize> {
+        // Small fixed-length JSON bodies can take the ordinary path even for
+        // images and embeddings. Cap vector capacity at the reserved size.
+        match self.body {
+            Body::Ignore => None,
+            Body::Events(_) => Some(2 * MAX_BUFFER_BYTES),
+            _ if length.is_some_and(|n| n <= MAX_BUFFER_BYTES as u64) => {
+                let size = length?.max(1) as usize;
+                self.body = Body::Json(Vec::new(), size);
+                Some(size)
+            }
+            Body::Json(..) => length.is_none().then_some(MAX_BUFFER_BYTES),
+            Body::Images(..) => Some(MAX_BUFFER_BYTES),
+            Body::Embeddings(..) => Some(MAX_BUFFER_BYTES * 2),
+        }
+    }
+
     pub fn feed(&mut self, bytes: &[u8]) {
         match &mut self.body {
-            Body::Json(buffer) => {
-                // A batch of embeddings includes a vector for every input.
-                // Its single larger buffer still fits the SSE allocation budget.
-                let limit = if self.surface == Surface::Embeddings {
-                    2 * MAX_BUFFER_BYTES
+            Body::Json(buffer, limit) => {
+                if bytes.len() <= *limit - buffer.len() {
+                    append(buffer, bytes, *limit);
                 } else {
-                    MAX_BUFFER_BYTES
-                };
-                if bytes.len() <= limit - buffer.len() {
-                    append(buffer, bytes, limit);
-                } else {
+                    self.body = Body::Ignore;
+                }
+            }
+            Body::Embeddings(buffer, trimmer) => {
+                if !trimmer.feed(buffer, bytes) {
                     self.body = Body::Ignore;
                 }
             }
@@ -92,7 +177,8 @@ impl NativeUsage {
 
     pub fn finish(&mut self) -> Option<Units> {
         match &mut self.body {
-            Body::Json(buffer) | Body::Images(buffer, _) => {
+            Body::Embeddings(_, state) if !state.complete() => None,
+            Body::Json(buffer, _) | Body::Images(buffer, _) | Body::Embeddings(buffer, _) => {
                 let envelope: UsageEnvelope<'_> = serde_json::from_slice(buffer).ok()?;
                 match self.surface {
                     Surface::Embeddings => decode::<EmbeddingUsage>(envelope.usage)?.units(),
@@ -100,18 +186,39 @@ impl NativeUsage {
                         decode::<TranscriptionUsage>(envelope.usage)?.units()
                     }
                     Surface::Images => decode::<ImageUsage>(envelope.usage)?.units(),
-                    _ => usage(self.surface, envelope).map(Units::from),
+                    _ => usage(self.surface, envelope),
                 }
             }
             _ => self.terminal(),
         }
     }
 
+    pub fn stream_failed(&self) -> bool {
+        matches!(&self.body,Body::Events(events) if events.failed)
+    }
+
     pub fn terminal(&self) -> Option<Units> {
         match &self.body {
-            Body::Events(events) => events.result,
+            Body::Events(events) => events.result(),
             _ => None,
         }
+    }
+
+    /// Flat-rate images are charged from completed outputs, never requested n.
+    /// Ignore malformed or token-bearing responses to prevent double charging.
+    pub fn image_count(&self) -> Option<u64> {
+        #[derive(Deserialize)]
+        struct Answer<'a> {
+            #[serde(borrow)]
+            usage: Option<&'a RawValue>,
+            #[serde(deserialize_with = "count_images")]
+            data: u64,
+        }
+        let (Body::Images(buffer, _) | Body::Json(buffer, _)) = &self.body else {
+            return None;
+        };
+        let answer: Answer<'_> = serde_json::from_slice(buffer).ok()?;
+        (answer.usage.is_none() && answer.data > 0).then_some(answer.data)
     }
 
     pub fn has_transcript(&self) -> bool {
@@ -122,7 +229,7 @@ impl NativeUsage {
         }
 
         match (&self.body, self.surface) {
-            (Body::Json(buffer), Surface::Transcriptions) => {
+            (Body::Json(buffer, _), Surface::Transcriptions) => {
                 serde_json::from_slice::<Transcript>(buffer)
                     .is_ok_and(|transcript| transcript.text.get().starts_with('"'))
             }
@@ -131,79 +238,32 @@ impl NativeUsage {
     }
 }
 
-/// Copies JSON while keeping only the first bytes of each long string, so an
-/// image answer's usage can be read without holding its base64 data. A string
-/// is only cut outside an escape, before a byte that starts a character and is
-/// not a backslash, so the copy stays valid JSON and valid UTF-8.
-#[derive(Default)]
-struct LongStringTrimmer {
-    open: bool,
-    escaped: bool,
-    hex_left: u8,
-    kept: usize,
-    cut: bool,
-}
-
-const KEPT_STRING_BYTES: usize = 256;
-
-impl LongStringTrimmer {
-    fn feed(&mut self, buffer: &mut Vec<u8>, mut bytes: &[u8]) -> bool {
-        while !bytes.is_empty() {
-            if self.cut && !self.escaped && self.hex_left == 0 {
-                // Skip the rest of a cut string without copying it.
-                let Some(at) = memchr::memchr2(b'"', b'\\', bytes) else {
-                    return true;
-                };
-                bytes = &bytes[at..];
-            }
-            let byte = bytes[0];
-            bytes = &bytes[1..];
-            let keep = if !self.open {
-                if byte == b'"' {
-                    self.open = true;
-                    self.kept = 0;
-                }
-                true
-            } else if self.escaped {
-                self.escaped = false;
-                if byte == b'u' {
-                    self.hex_left = 4;
-                }
-                !self.cut
-            } else if self.hex_left > 0 {
-                self.hex_left -= 1;
-                !self.cut
-            } else if byte == b'"' {
-                self.open = false;
-                self.cut = false;
-                true
-            } else if byte == b'\\' {
-                self.escaped = true;
-                !self.cut
-            } else {
-                // Backslashes never start a cut (see above), so a surrogate
-                // pair of escapes is kept or dropped whole.
-                if self.kept >= KEPT_STRING_BYTES && !is_continuation(byte) {
-                    self.cut = true;
-                }
-                !self.cut
-            };
-            if keep {
-                if buffer.len() >= MAX_BUFFER_BYTES {
-                    return false;
-                }
-                if self.open {
-                    self.kept += 1;
-                }
-                append(buffer, &[byte], MAX_BUFFER_BYTES);
-            }
+// Count in place. A single observed answer must not allocate a Vec of
+// output metadata in addition to the reserved inspection buffer.
+fn count_images<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u64, D::Error> {
+    struct Counter;
+    impl<'de> serde::de::Visitor<'de> for Counter {
+        type Value = u64;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a list of image results")
         }
-        true
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<u64, A::Error> {
+            #[derive(Deserialize)]
+            struct Image<'a> {
+                b64_json: Option<&'a str>,
+                url: Option<&'a str>,
+            }
+            let mut count = 0;
+            while let Some(image) = seq.next_element::<Image<'de>>()? {
+                if image.b64_json.is_none_or(str::is_empty) && image.url.is_none_or(str::is_empty) {
+                    return Err(serde::de::Error::custom("incomplete image result"));
+                }
+                count += 1;
+            }
+            Ok(count)
+        }
     }
-}
-
-const fn is_continuation(byte: u8) -> bool {
-    byte & 0xC0 == 0x80
+    de.deserialize_seq(Counter)
 }
 
 fn fits(buffer: &[u8], bytes: &[u8]) -> bool {
@@ -219,199 +279,79 @@ fn append(buffer: &mut Vec<u8>, bytes: &[u8], limit: usize) {
     buffer.extend_from_slice(bytes);
 }
 
-#[derive(Default)]
-struct Events {
-    line: Vec<u8>,
-    data: Vec<u8>,
-    kind: Option<Kind>,
-    has_data: bool,
-    cr: bool,
-    oversized_line: bool,
-    oversized_event: bool,
-    done: bool,
-    result: Option<Units>,
-    anthropic: Option<Tokens>,
-    anthropic_delta: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    MessageStart,
-    MessageDelta,
-    MessageStop,
-    ResponseTerminal,
-    TranscriptionDone,
-    Error,
-    Other,
-}
-
-impl Kind {
-    fn from_bytes(value: &[u8]) -> Self {
-        match value {
-            b"message_start" => Self::MessageStart,
-            b"message_delta" => Self::MessageDelta,
-            b"message_stop" => Self::MessageStop,
-            b"response.completed" | b"response.incomplete" | b"response.failed" => {
-                Self::ResponseTerminal
-            }
-            b"transcript.text.done" => Self::TranscriptionDone,
-            b"error" => Self::Error,
-            _ => Self::Other,
-        }
-    }
-}
-
-impl Events {
-    fn feed(&mut self, surface: Surface, mut bytes: &[u8]) {
-        while !bytes.is_empty() && !self.done {
-            if std::mem::take(&mut self.cr) && bytes[0] == b'\n' {
-                bytes = &bytes[1..];
-                continue;
-            }
-            let end = memchr::memchr2(b'\r', b'\n', bytes).unwrap_or(bytes.len());
-            let fragment = &bytes[..end];
-            if !self.oversized_line {
-                if fits(&self.line, fragment) {
-                    append(&mut self.line, fragment, MAX_BUFFER_BYTES);
-                } else {
-                    self.oversized_line = true;
-                }
-            }
-            if end == bytes.len() {
-                break;
-            }
-            self.cr = bytes[end] == b'\r';
-            bytes = &bytes[end + 1..];
-            self.line_ended(surface);
-            self.line.clear();
-            self.oversized_line = false;
-        }
-    }
-
-    fn line_ended(&mut self, surface: Surface) {
-        if self.oversized_line {
-            self.oversized_event = true;
-            return;
-        }
-        if self.line.is_empty() {
-            self.dispatch(surface);
-            self.data.clear();
-            self.kind = None;
-            self.has_data = false;
-            self.oversized_event = false;
-            return;
-        }
-        let mut parts = self.line.splitn(2, |&byte| byte == b':');
-        let field = parts.next().unwrap_or_default();
-        let value = parts.next().unwrap_or_default();
-        let value = value.strip_prefix(b" ").unwrap_or(value);
-        match field {
-            b"event" => self.kind = Some(Kind::from_bytes(value)),
-            b"data" => {
-                let separator_size = usize::from(self.has_data);
-                if self.data.len() + separator_size + value.len() > MAX_BUFFER_BYTES {
-                    self.oversized_event = true;
-                    return;
-                }
-                if self.has_data {
-                    append(&mut self.data, b"\n", MAX_BUFFER_BYTES);
-                }
-                append(&mut self.data, value, MAX_BUFFER_BYTES);
-                self.has_data = true;
-            }
-            _ => {}
-        }
-    }
-
-    fn dispatch(&mut self, surface: Surface) {
-        if self.kind == Some(Kind::Other) {
-            // These are content deltas, pings, and other non-usage events.
-            // Their size does not affect whether we can read later usage.
-            return;
-        }
-        if self.oversized_event || self.kind == Some(Kind::Error) {
-            self.done = true;
-            return;
-        }
-        if !self.has_data {
-            return;
-        }
-        let Ok(event) = serde_json::from_slice::<Event>(&self.data) else {
-            self.done = true;
-            return;
-        };
-        let kind = Kind::from_bytes(event.kind.as_bytes());
-        if self.kind.is_some_and(|expected| expected != kind) {
-            self.done = true;
-            return;
-        }
-        match (surface, kind) {
-            (Surface::Messages, Kind::MessageStart) => {
-                if self.anthropic.is_some() {
-                    self.done = true;
-                    return;
-                }
-                self.anthropic = event
-                    .message
-                    .and_then(decode)
-                    .and_then(|message| usage(surface, message));
-                self.done = self.anthropic.is_none();
-            }
-            (Surface::Messages, Kind::MessageDelta) => {
-                self.anthropic = self
-                    .anthropic
-                    .zip(event.usage.and_then(decode::<MessageDelta>))
-                    .and_then(|(previous, delta)| delta.apply(previous));
-                self.anthropic_delta = true;
-                self.done = self.anthropic.is_none();
-            }
-            (Surface::Messages, Kind::MessageStop) => {
-                self.done = true;
-                self.result = self
-                    .anthropic
-                    .filter(|_| self.anthropic_delta)
-                    .map(Units::from);
-            }
-            (Surface::Responses, Kind::ResponseTerminal) => {
-                self.done = true;
-                self.result = event
-                    .response
-                    .and_then(decode)
-                    .and_then(|response| usage(surface, response))
-                    .map(Units::from);
-            }
-            (Surface::Transcriptions, Kind::TranscriptionDone) => {
-                self.done = true;
-                self.result = event
-                    .usage
-                    .and_then(decode::<TranscriptionUsage>)
-                    .and_then(TranscriptionUsage::units);
-            }
-            (_, Kind::Error) => self.done = true,
-            _ => {}
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct Event<'a> {
-    #[serde(rename = "type")]
-    kind: &'a str,
-    message: Option<&'a RawValue>,
-    response: Option<&'a RawValue>,
-    usage: Option<&'a RawValue>,
-}
-
 #[derive(Deserialize)]
 struct UsageEnvelope<'a> {
     #[serde(borrow)]
     usage: &'a RawValue,
+    service_tier: Option<&'a str>,
 }
 
-fn usage(surface: Surface, envelope: UsageEnvelope<'_>) -> Option<Tokens> {
+// Retain only recognized billing classes, never arbitrary response text.
+fn tier(value: Option<&str>) -> Option<&'static str> {
+    [
+        "auto",
+        "default",
+        "standard",
+        "flex",
+        "priority",
+        "scale",
+        "batch",
+        "standard_only",
+    ]
+    .into_iter()
+    .find(|t| Some(*t) == value)
+}
+
+pub(crate) fn reported(surface: Surface, body: &[u8]) -> Option<Units> {
+    usage(surface, serde_json::from_slice(body).ok()?)
+}
+
+fn usage(surface: Surface, envelope: UsageEnvelope<'_>) -> Option<Units> {
     match surface {
-        Surface::Messages => decode::<MessageUsage>(envelope.usage).map(MessageUsage::tokens),
-        Surface::Responses => decode::<ResponseUsage>(envelope.usage)?.tokens(),
+        Surface::Messages => {
+            let message = decode::<MessageUsage>(envelope.usage)?;
+            let units = Units {
+                tokens: Tokens {
+                    input_tokens: message.input_tokens,
+                    cache_read_input_tokens: message.cache_read_input_tokens,
+                    cache_creation_input_tokens: message.cache_creation_input_tokens,
+                    output_tokens: message.output_tokens,
+                },
+                cache_creation: message.cache_creation,
+                service_tier: tier(message.service_tier.or(envelope.service_tier)),
+                ..Default::default()
+            };
+            (!units
+                .cache_creation
+                .is_some_and(|c| !c.matches(units.tokens.cache_creation_input_tokens)))
+            .then_some(units)
+        }
+        Surface::Chat | Surface::Responses => {
+            let (total, output, details) = if surface == Surface::Chat {
+                let v = decode::<ChatUsage>(envelope.usage)?;
+                (
+                    v.prompt_tokens,
+                    v.completion_tokens,
+                    v.prompt_tokens_details,
+                )
+            } else {
+                let v = decode::<ResponseUsage>(envelope.usage)?;
+                (v.input_tokens, v.output_tokens, v.input_tokens_details)
+            };
+            let details = details.unwrap_or_default();
+            Some(Units {
+                tokens: Tokens {
+                    input_tokens: total
+                        .checked_sub(details.cached_tokens)?
+                        .checked_sub(details.cache_write_tokens)?,
+                    cache_read_input_tokens: details.cached_tokens,
+                    cache_creation_input_tokens: details.cache_write_tokens,
+                    output_tokens: output,
+                },
+                service_tier: tier(envelope.service_tier),
+                ..Default::default()
+            })
+        }
         _ => None,
     }
 }
@@ -421,24 +361,15 @@ fn decode<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
 }
 
 #[derive(Deserialize)]
-struct MessageUsage {
+struct MessageUsage<'a> {
     input_tokens: u64,
     #[serde(default)]
     cache_read_input_tokens: u64,
     #[serde(default)]
     cache_creation_input_tokens: u64,
+    cache_creation: Option<CacheCreation>,
+    service_tier: Option<&'a str>,
     output_tokens: u64,
-}
-
-impl MessageUsage {
-    fn tokens(self) -> Tokens {
-        [
-            self.input_tokens,
-            self.cache_read_input_tokens,
-            self.cache_creation_input_tokens,
-            self.output_tokens,
-        ]
-    }
 }
 
 #[derive(Deserialize)]
@@ -446,22 +377,41 @@ struct MessageDelta {
     input_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
+    cache_creation: Option<CacheCreation>,
     output_tokens: u64,
 }
 
 impl MessageDelta {
-    fn apply(self, previous: Tokens) -> Option<Tokens> {
-        let next = [
-            self.input_tokens.unwrap_or(previous[0]),
-            self.cache_read_input_tokens.unwrap_or(previous[1]),
-            self.cache_creation_input_tokens.unwrap_or(previous[2]),
-            self.output_tokens,
-        ];
-        next.iter()
-            .zip(previous)
-            .all(|(&current, prior)| current >= prior)
-            .then_some(next)
+    fn apply(self, mut previous: Units) -> Option<Units> {
+        let prior = previous.tokens;
+        let next = Tokens {
+            input_tokens: self.input_tokens.unwrap_or(prior.input_tokens),
+            cache_read_input_tokens: self
+                .cache_read_input_tokens
+                .unwrap_or(prior.cache_read_input_tokens),
+            cache_creation_input_tokens: self
+                .cache_creation_input_tokens
+                .unwrap_or(prior.cache_creation_input_tokens),
+            output_tokens: self.output_tokens,
+        };
+        previous.tokens = next;
+        previous.cache_creation = self.cache_creation.or(previous.cache_creation);
+        (next.input_tokens >= prior.input_tokens
+            && next.cache_read_input_tokens >= prior.cache_read_input_tokens
+            && next.cache_creation_input_tokens >= prior.cache_creation_input_tokens
+            && next.output_tokens >= prior.output_tokens
+            && !previous
+                .cache_creation
+                .is_some_and(|c| !c.matches(next.cache_creation_input_tokens)))
+        .then_some(previous)
     }
+}
+
+#[derive(Deserialize)]
+struct ChatUsage {
+    prompt_tokens: u64,
+    prompt_tokens_details: Option<InputDetails>,
+    completion_tokens: u64,
 }
 
 #[derive(Deserialize)]
@@ -476,20 +426,6 @@ struct ResponseUsage {
 struct InputDetails {
     cached_tokens: u64,
     cache_write_tokens: u64,
-}
-
-impl ResponseUsage {
-    fn tokens(self) -> Option<Tokens> {
-        let details = self.input_tokens_details.unwrap_or_default();
-        Some([
-            self.input_tokens
-                .checked_sub(details.cached_tokens)?
-                .checked_sub(details.cache_write_tokens)?,
-            details.cached_tokens,
-            details.cache_write_tokens,
-            self.output_tokens,
-        ])
-    }
 }
 
 #[derive(Deserialize)]
@@ -511,7 +447,7 @@ impl EmbeddingUsage {
         {
             return None;
         }
-        Some(Units::from([input, 0, 0, 0]))
+        Some(Tokens::text(input, 0).into())
     }
 }
 
@@ -553,7 +489,7 @@ impl ImageUsage {
             return None;
         }
         Some(Units {
-            tokens: [input.text_tokens, 0, 0, output.text_tokens],
+            tokens: Tokens::text(input.text_tokens, output.text_tokens),
             image_input_tokens: Some(input.image_tokens),
             image_output_tokens: Some(output.image_tokens),
             ..Units::default()
@@ -617,7 +553,7 @@ impl TranscriptionUsage {
                     return None;
                 }
                 Some(Units {
-                    tokens: [text, 0, 0, output_tokens],
+                    tokens: Tokens::text(text, output_tokens),
                     audio_input_tokens: Some(audio),
                     ..Units::default()
                 })
@@ -786,7 +722,7 @@ mod tests {
         assert_eq!(
             observer.finish(),
             Some(Units {
-                tokens: [9, 0, 0, 0],
+                tokens: Tokens::text(9, 0),
                 image_input_tokens: Some(3),
                 image_output_tokens: Some(20),
                 ..Units::default()
@@ -802,7 +738,7 @@ mod tests {
         assert_eq!(
             observer.finish(),
             Some(Units {
-                tokens: [5, 0, 0, 0],
+                tokens: Tokens::text(5, 0),
                 image_input_tokens: Some(0),
                 image_output_tokens: Some(2),
                 ..Units::default()
@@ -902,7 +838,7 @@ mod tests {
         assert_eq!(
             observer.terminal(),
             Some(Units {
-                tokens: [2, 0, 0, 5],
+                tokens: Tokens::text(2, 5),
                 audio_input_tokens: Some(12),
                 ..Units::default()
             })
@@ -911,5 +847,150 @@ mod tests {
         let mut observer = NativeUsage::new(Surface::Transcriptions, "application/json");
         observer.feed(br#"{"usage":{"type":"tokens","input_tokens":5,"output_tokens":2}}"#);
         assert_eq!(observer.finish(), None);
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    #[test]
+    fn seeded_sse_partitions_keep_terminals_and_errors() {
+        let cases = [
+            (
+                Surface::Chat,
+                "data: {\"usage\":null,\"choices\":[{\"delta\":{\"content\":\"🎨\"}}]}\r\n\r\ndata: {\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2}}\n\n",
+                "data: [DONE]\n\n",
+                Some(Units::from([9, 0, 0, 2])),
+                false,
+            ),
+            (
+                Surface::Chat,
+                "data: {\"usage\":null}\n\n",
+                "data: [DONE]\n\n",
+                None,
+                false,
+            ),
+            (
+                Surface::Chat,
+                "data: {\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2}}\n\n",
+                "data: {\"error\":{\"message\":\"interrupted\"}}\n\n",
+                None,
+                true,
+            ),
+            (
+                Surface::Messages,
+                ": keepalive\r\n\r\nevent: ping\r\ndata: {}\r\n\r\nevent: message_start\ndata: {\"type\":\"message_start\",\ndata: \"message\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":8}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                Some(Units::from([3, 0, 0, 8])),
+                false,
+            ),
+            (
+                Surface::Messages,
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{}}\n\n",
+                "event: error\ndata: {\"type\":\"error\"}\n\n",
+                None,
+                true,
+            ),
+            (
+                Surface::Messages,
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{}}\n\n",
+                "data: {\"type\":\"error\"}\n\n",
+                None,
+                true,
+            ),
+            (
+                Surface::Messages,
+                "event: ping\ndata: {}\n\n",
+                "event: error\ndata: {\"type\":\"error\"}\n\n",
+                None,
+                true,
+            ),
+            (
+                Surface::Responses,
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Å\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":7}}}\r\n\r\n",
+                Some(Units::from([5, 0, 0, 7])),
+                false,
+            ),
+            (
+                Surface::Transcriptions,
+                "data: {\"type\":\"transcript.text.delta\",\"delta\":\"hi\"}\n\n",
+                "data: {\"type\":\"transcript.text.done\",\"usage\":{\"type\":\"duration\",\"seconds\":2.5}}\n\n",
+                Some(Units {
+                    audio_duration_ms: Some(2500),
+                    ..Default::default()
+                }),
+                false,
+            ),
+        ];
+        for (surface, prefix, end, units, failed) in cases {
+            for seed in 1..=100u32 {
+                let mut observer = NativeUsage::new(surface, "text/event-stream");
+                let mut n = seed;
+                for data in [prefix, end] {
+                    assert_eq!(observer.terminal(), None);
+                    let mut rest = data.as_bytes();
+                    while !rest.is_empty() {
+                        n = n.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let len = (1 + (n as usize % 15)).min(rest.len());
+                        observer.feed(&rest[..len]);
+                        rest = &rest[len..];
+                    }
+                }
+                assert_eq!(observer.finish(), units, "{surface:?} seed {seed}");
+                assert_eq!(observer.stream_failed(), failed);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_billing_decoder_is_stricter_than_legacy_responses() {
+        for (total, read, write, expected) in [
+            (0, 0, 0, Some(0)),
+            (4, 4, 0, Some(0)),
+            (9, 5, 1, Some(3)),
+            (6, 5, 2, None),
+        ] {
+            let chat = serde_json::json!({"usage":{"prompt_tokens":total,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":read,"cache_write_tokens":write}}});
+            let responses = serde_json::json!({"usage":{"input_tokens":total,"output_tokens":2,"input_tokens_details":{"cached_tokens":read,"cache_write_tokens":write}}});
+            let left = reported(Surface::Chat, chat.to_string().as_bytes());
+            assert_eq!(
+                left,
+                reported(Surface::Responses, responses.to_string().as_bytes())
+            );
+            assert_eq!(left.map(|u| u.tokens.input_tokens), expected);
+        }
+        let good=br#"{"usage":{"input_tokens":1,"output_tokens":3,"cache_creation_input_tokens":9,"cache_creation":{"ephemeral_5m_input_tokens":2,"ephemeral_1h_input_tokens":7},"service_tier":"standard"}}"#;
+        let measured = reported(Surface::Messages, good).unwrap();
+        assert_eq!(
+            measured.cache_creation.unwrap().ephemeral_1h_input_tokens,
+            7
+        );
+        assert_eq!(measured.service_tier, Some("standard"));
+        let bad = String::from_utf8_lossy(good).replace(":9", ":8");
+        assert_eq!(reported(Surface::Messages, bad.as_bytes()), None);
+    }
+
+    #[test]
+    fn inspect_large_embedding_without_materializing_the_vector() {
+        let mut observer = NativeUsage::new(Surface::Embeddings, "application/json");
+        let line = "1.25e-06,".repeat(4096);
+        observer.feed(br#"{"data":[{"embedding":["#);
+        for _ in 0..120 {
+            observer.feed(line.as_bytes());
+        }
+        observer.feed(br#"-1]}],"usage":{"prompt_tokens":62}}"#);
+        assert_eq!(observer.finish(), Some(Units::from([62, 0, 0, 0])));
+        assert!(matches!(observer.body,Body::Embeddings(ref buf,_) if buf.capacity()<2048));
+        for malformed in ["1,", "1 2", "-1.e+6", "0,,0", "01", "1.5e", "1", "1,+2"] {
+            let mut observer = NativeUsage::new(Surface::Embeddings, "application/json");
+            observer.feed(b"{\"data\":[");
+            observer.feed(malformed.as_bytes());
+            if malformed != "1" {
+                observer.feed(b"],\"usage\":{\"prompt_tokens\":62}}");
+            }
+            assert_eq!(observer.finish(), None, "{malformed}");
+        }
     }
 }

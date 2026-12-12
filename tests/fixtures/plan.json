@@ -1,0 +1,39 @@
+{
+  "now_s": 100,
+  "recorded_at_s": 98,
+  "max_age_s": 60,
+  "attempts": 0,
+  "phase": "before_send",
+  "surface": "chat",
+  "mode": "raw",
+  "requires": ["vision"],
+  "locality": "local",
+  "permitted": ["desk", "lab"],
+  "approved": {
+    "desk": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "lab": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "weights": {"cost": 1, "latency": 1, "failure": 1},
+  "require_price": true,
+  "respect_cooldown": false,
+  "candidates": [
+    {
+      "upstream": "desktop", "spend_allowed": true, "available": true, "estimate_micro_usd": 0,
+      "model": {
+        "id": "desk", "route_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "locality": "local", "surfaces": {"chat": "raw"}, "capabilities": {"chat": {"vision": true}}
+      }
+    },
+    {
+      "upstream": "lab-host", "spend_allowed": true, "available": true, "estimate_micro_usd": 0,
+      "model": {
+        "id": "lab", "route_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "locality": "local", "surfaces": {"chat": "raw"}, "capabilities": {"chat": {"vision": true}}
+      }
+    }
+  ],
+  "history": {
+    "desktop": [{"at_s": 90, "outcome": "success", "latency_ms": 150}],
+    "lab-host": [{"at_s": 94, "outcome": "success", "latency_ms": 120}]
+  }
+}

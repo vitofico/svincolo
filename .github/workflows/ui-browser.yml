@@ -1,0 +1,15 @@
+name: Dashboard browser checks
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  offline-pages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm install --prefix "$RUNNER_TEMP/ui" --no-save playwright@1.60.0
+      - run: '"$RUNNER_TEMP/ui/node_modules/.bin/playwright" install --with-deps chromium'
+      - run: NODE_PATH="$RUNNER_TEMP/ui/node_modules" node tests/ui-browser.cjs

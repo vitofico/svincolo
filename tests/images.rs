@@ -1,12 +1,12 @@
+mod support;
 use std::{
     collections::VecDeque,
     fs,
-    io::{BufRead, BufReader},
     net::Ipv4Addr,
-    process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use support::{Gateway, WAIT};
 
 use axum::{
     Router,
@@ -16,9 +16,8 @@ use axum::{
     response::Response,
 };
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::timeout};
+use tokio::{net::TcpListener, sync::mpsc, time::timeout};
 
-const WAIT: Duration = Duration::from_secs(5);
 const IMAGES: &str = "/v1/images/generations";
 const PROVIDER_KEY: &str = "synthetic_image_provider_key";
 const APP_KEY: &str = "svincolo_image_app";
@@ -63,17 +62,12 @@ async fn provider(State(mock): State<Arc<Mock>>, request: Request) -> Response {
 }
 
 struct Fixture {
-    router: Child,
-    mock: JoinHandle<()>,
+    gateway: Gateway,
     calls: mpsc::UnboundedReceiver<Seen>,
-    client: reqwest::Client,
-    base_url: String,
-    directory: tempfile::TempDir,
 }
 
 impl Fixture {
     async fn start(replies: impl IntoIterator<Item = (u16, String)>) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let upstream_addr = upstream.local_addr().unwrap();
         let (calls_tx, calls) = mpsc::unbounded_channel();
@@ -103,15 +97,8 @@ impl Fixture {
         fs::write(path.join("limits.json"), limits.to_string()).unwrap();
         let usage = json!({"recorded_at":now,"periods":{"month":period}});
         fs::write(path.join("usage.json"), usage.to_string()).unwrap();
-        let config = path.join("svincolo.toml");
-        fs::write(
-            &config,
-            format!(
-                r#"version = 1
-
-[server]
-listen = "127.0.0.1:0"
-
+        let settings = format!(
+            r#"
 [[upstream]]
 name = "images"
 kind = "openai"
@@ -154,52 +141,17 @@ name = "capped"
 key_file = "capped.key"
 routes = ["cover"]
 "#
-            ),
-        )
-        .unwrap();
-        let router = Command::new(env!("CARGO_BIN_EXE_svincolo"))
-            .env("SVINCOLO_SPEND_DIR", path)
-            .args(["serve", "--config"])
-            .arg(config)
-            .stdout(fs::File::create(path.join("router.log")).unwrap())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut fixture = Self {
-            router,
-            mock,
+        );
+        Self {
+            gateway: Gateway::start(directory, settings, mock).await,
             calls,
-            client: reqwest::Client::builder()
-                .no_proxy()
-                .timeout(WAIT)
-                .build()
-                .unwrap(),
-            base_url: String::new(),
-            directory,
-        };
-        let stderr = fixture.router.stderr.take().unwrap();
-        let line = timeout(
-            WAIT,
-            tokio::task::spawn_blocking(move || {
-                let mut line = String::new();
-                BufReader::new(stderr).read_line(&mut line).unwrap();
-                line
-            }),
-        )
-        .await
-        .expect("Svincolo did not report its listener")
-        .unwrap();
-        let address = line
-            .trim()
-            .strip_prefix("svincolo: listening on ")
-            .unwrap_or_else(|| panic!("Svincolo startup failed: {line}"));
-        fixture.base_url = format!("http://{address}");
-        fixture
+        }
     }
 
     async fn post(&self, path: &str, key: &str, body: &str) -> reqwest::Response {
-        self.client
-            .post(format!("{}{path}", self.base_url))
+        self.gateway
+            .client
+            .post(format!("{}{path}", self.gateway.base_url))
             .bearer_auth(key)
             .header("content-type", "application/json")
             .body(body.to_owned())
@@ -220,19 +172,7 @@ routes = ["cover"]
     }
 
     fn events(&self) -> Vec<Value> {
-        let log = fs::read_to_string(self.directory.path().join("router.log")).unwrap();
-        log.lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|event| event["event"] == "native_usage")
-            .collect()
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = self.router.kill();
-        let _ = self.router.wait();
-        self.mock.abort();
+        self.gateway.events("native_usage")
     }
 }
 

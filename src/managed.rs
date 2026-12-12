@@ -1,14 +1,16 @@
+mod answer;
 mod openai_schema;
+use crate::native_usage::{self, Tokens, Units};
+use answer::Answer;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
     body::{Body, to_bytes},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::StatusCode,
     response::Response,
 };
 use jsonschema::{PatternOptions, Validator};
-use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -46,24 +48,48 @@ pub struct Report {
     pub attempts: u8,
     pub known_attempts: u8,
     pub mode: Option<StructuredMode>,
-    usage: Usage,
+    pub usage: Tokens,
+    measured: Vec<Attempt>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Attempt {
+    pub timestamp_s: u64,
+    pub mode: &'static str,
+    pub units: Option<Units>,
+}
+
+fn timestamp_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 impl Report {
-    pub fn usage_tokens(&self) -> [u64; 4] {
-        [
-            self.usage.input_tokens,
-            self.usage.cache_read_input_tokens,
-            self.usage.cache_creation_input_tokens,
-            self.usage.output_tokens,
-        ]
+    pub fn attempt(&self, index: usize) -> Attempt {
+        // A failure or cancellation can occur after dispatch but before decode.
+        self.measured
+            .get(index)
+            .copied()
+            .unwrap_or_else(|| self.observation(None))
+    }
+
+    fn observation(&self, units: Option<Units>) -> Attempt {
+        Attempt {
+            timestamp_s: timestamp_s(),
+            mode: self.mode.map_or("plain", StructuredMode::as_str),
+            units,
+        }
     }
 
     fn record_usage(&mut self, dialect: ManagedDialect, raw: &[u8]) {
-        if let Some(usage) = Usage::reported(dialect, raw) {
+        let units = native_usage::reported(dialect.upstream_surface(), raw);
+        if let Some(measured) = units {
             self.known_attempts += 1;
-            self.usage.add(&usage);
+            self.usage.add(measured.tokens);
         }
+        self.measured.push(self.observation(units));
     }
 }
 
@@ -86,17 +112,21 @@ pub fn prepare(body: &[u8], model: &str, settings: &ManagedSettings) -> Result<P
         return Err(too_large());
     }
     let mut input: Map<String, Value> = serde_json::from_slice(body).map_err(|_| unsupported())?;
-    if input.remove("stream").is_some_and(|stream| stream != false)
-        || ["tools", "tool_choice", "functions", "function_call"]
-            .iter()
-            .any(|key| input.contains_key(*key))
-    {
-        return Err(capability(
-            "Managed chat accepts one non-streaming answer without tools.",
-        ));
+    if input.remove("stream").is_some_and(|stream| stream != false) {
+        return Err(capability(STREAM));
+    }
+    for (field, message) in [
+        ("tools", TOOLS),
+        ("tool_choice", TOOL_CHOICE),
+        ("functions", FUNCTIONS),
+        ("function_call", FUNCTION_CALL),
+    ] {
+        if input.contains_key(field) {
+            return Err(capability(message));
+        }
     }
     if input.remove("n").is_some_and(|n| n != 1) {
-        return Err(unsupported());
+        return Err(invalid(N_COUNT));
     }
     input.remove("model");
     let validation = parse_format(input.remove("response_format"))?;
@@ -129,22 +159,29 @@ pub fn prepare(body: &[u8], model: &str, settings: &ManagedSettings) -> Result<P
             "This route has no mode for the requested output.",
         ));
     }
-    let max_tokens = match input
-        .remove("max_completion_tokens")
-        .or_else(|| input.remove("max_tokens"))
-    {
+    let modern = input.remove("max_completion_tokens");
+    let legacy = input.remove("max_tokens");
+    if modern.is_some() && legacy.is_some() && modern != legacy {
+        return Err(invalid(TOKEN_CONFLICT));
+    }
+    let limit_error = if modern.is_some() {
+        MAX_COMPLETION
+    } else {
+        MAX_LEGACY
+    };
+    let max_tokens = match modern.or(legacy) {
         Some(value) => value
             .as_u64()
             .filter(|value| (1..=32768).contains(value))
-            .ok_or_else(unsupported)?,
+            .ok_or_else(|| invalid(limit_error))?,
         None => u64::from(settings.default_max_tokens),
     };
-    input.remove("max_tokens");
     let (request, dropped_params) = match dialect {
         ManagedDialect::Anthropic => anthropic_request(input, model, max_tokens)?,
-        ManagedDialect::Openai | ManagedDialect::Ollama => {
-            (chat_request(input, model, max_tokens, dialect)?, Vec::new())
-        }
+        ManagedDialect::Openai | ManagedDialect::Ollama | ManagedDialect::Compatible => (
+            chat_request(input, model, max_tokens, settings)?,
+            Vec::new(),
+        ),
     };
     Ok(Prepared {
         request,
@@ -200,7 +237,7 @@ fn chat_request(
     mut input: Map<String, Value>,
     model: &str,
     max_tokens: u64,
-    dialect: ManagedDialect,
+    settings: &ManagedSettings,
 ) -> Result<Value, Failure> {
     let messages = input
         .get_mut("messages")
@@ -254,11 +291,13 @@ fn chat_request(
         return Err(unsupported());
     }
     input.insert("model".into(), model.into());
-    let limit = if dialect == ManagedDialect::Openai {
-        "max_completion_tokens"
-    } else {
-        "max_tokens"
-    };
+    let limit = settings
+        .max_token_field
+        .unwrap_or(if settings.dialect == ManagedDialect::Openai {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        });
     input.insert(limit.into(), max_tokens.into());
     Ok(Value::Object(input))
 }
@@ -358,32 +397,45 @@ fn parse_format(format: Option<Value>) -> Result<Validation, Failure> {
         Some("text") => Ok(Validation::Plain),
         Some("json_object") => Ok(Validation::Object),
         Some("json_schema") => {
-            let schema_invalid = || {
-                local(
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    "schema_invalid",
-                    "The requested JSON Schema could not be compiled offline.",
-                )
-            };
             let original = format
                 .pointer_mut("/json_schema/schema")
                 .map(Value::take)
-                .ok_or_else(schema_invalid)?;
+                .ok_or_else(|| schema_error(SCHEMA_MISSING))?;
             if original.to_string().len() > MAX_SCHEMA_BYTES {
-                return Err(schema_invalid());
+                return Err(schema_error(SCHEMA_SIZE));
             }
             let validator = jsonschema::options()
                 .offline()
                 .should_validate_formats(true)
                 .with_pattern_options(PatternOptions::fancy_regex().backtrack_limit(10_000))
                 .build(&original)
-                .map_err(|_| schema_invalid())?;
+                .map_err(|_| {
+                    schema_error(if has_external_reference(&original) {
+                        SCHEMA_REFERENCE
+                    } else {
+                        SCHEMA_COMPILE
+                    })
+                })?;
             Ok(Validation::Schema {
                 original,
                 validator: Box::new(validator),
             })
         }
         _ => Err(unsupported()),
+    }
+}
+
+fn has_external_reference(value: &Value) -> bool {
+    match value {
+        Value::Object(object) => object.iter().any(|(name, item)| {
+            (matches!(name.as_str(), "$ref" | "$dynamicRef" | "$recursiveRef")
+                && item
+                    .as_str()
+                    .is_some_and(|reference| !reference.is_empty() && !reference.starts_with('#')))
+                || has_external_reference(item)
+        }),
+        Value::Array(values) => values.iter().any(has_external_reference),
+        _ => false,
     }
 }
 
@@ -416,6 +468,29 @@ fn native_schema(schema: &Value) -> bool {
 }
 
 impl Prepared {
+    /// Metadata only. Never return the input, schema, translated request or credentials.
+    pub fn plan(&self, no_retry: bool) -> Value {
+        let fallback =
+            !no_retry && self.modes[0] == Some(StructuredMode::Native) && self.modes.len() > 1;
+        let repairs = if no_retry || matches!(self.validation, Validation::Plain) {
+            0
+        } else {
+            self.validation_retries
+        };
+        let modes = self
+            .modes
+            .iter()
+            .take(1 + usize::from(fallback))
+            .map(|mode| mode.map_or("plain", StructuredMode::as_str))
+            .collect::<Vec<_>>();
+        let field = if self.request.get("max_completion_tokens").is_some() {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        json!({"api":self.dialect.upstream_surface().as_str(),"modes":modes,"max_attempts":modes.len()+usize::from(repairs),"token_field":field,"max_tokens":self.request[field],"dropped_params":self.dropped_params})
+    }
+
     pub async fn run(
         mut self,
         target: &Target<'_>,
@@ -425,7 +500,7 @@ impl Prepared {
     ) -> Result<Response, ManagedError> {
         let mut mode_index = 0;
         let mut repairs = if no_retry { 0 } else { self.validation_retries };
-        let mut usage = Usage::default();
+        let mut usage = Tokens::default();
         loop {
             let mode = self.modes[mode_index];
             let body = self.encode(mode).map_err(|mut failure| {
@@ -474,7 +549,7 @@ impl Prepared {
                 .map_err(|_| protocol())?;
             report.record_usage(self.dialect, &raw);
             let answer = Answer::decode(self.dialect, &raw)?;
-            usage.add(&answer.usage);
+            usage.add(answer.usage);
             let text = &answer.text;
             let finish_reason = answer.finish_reason;
             if finish_reason == "content_filter" {
@@ -519,9 +594,11 @@ impl Prepared {
     }
 
     fn encode(&self, mode: Option<StructuredMode>) -> Result<OutboundBody, Failure> {
-        let mut request = self.request.clone();
+        // Plain calls need no prompt, schema or repair mutation.
+        let mut request = std::borrow::Cow::Borrowed(&self.request);
         match mode {
             Some(StructuredMode::Native) => {
+                let request = request.to_mut();
                 let schema = self
                     .native_schema
                     .as_ref()
@@ -531,7 +608,9 @@ impl Prepared {
                         request["output_config"]["format"] =
                             json!({"type":"json_schema", "schema":schema});
                     }
-                    ManagedDialect::Openai | ManagedDialect::Ollama => {
+                    ManagedDialect::Openai
+                    | ManagedDialect::Ollama
+                    | ManagedDialect::Compatible => {
                         request["response_format"] = json!({"type":"json_schema",
                             "json_schema":{"name":"svincolo_response", "strict":true, "schema":schema}
                         });
@@ -539,6 +618,7 @@ impl Prepared {
                 }
             }
             Some(StructuredMode::Prompt) => {
+                let request = request.to_mut();
                 let mut instruction =
                     String::from("Return one JSON value without prose or code fences.");
                 match &self.validation {
@@ -647,264 +727,6 @@ fn format_refusal(dialect: ManagedDialect, bytes: &[u8]) -> bool {
     })
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Usage {
-    input_tokens: u64,
-    cache_read_input_tokens: u64,
-    cache_creation_input_tokens: u64,
-    output_tokens: u64,
-}
-
-impl Usage {
-    fn reported(dialect: ManagedDialect, raw: &[u8]) -> Option<Self> {
-        // Billing requires explicit core counts. The client response still uses
-        // the provider-specific decoder's legacy defaults.
-        #[derive(Deserialize)]
-        struct Envelope<T> {
-            usage: T,
-        }
-
-        match dialect {
-            ManagedDialect::Anthropic => {
-                let Envelope { usage } =
-                    serde_json::from_slice::<Envelope<NativeUsage>>(raw).ok()?;
-                Some(Self {
-                    input_tokens: usage.input_tokens,
-                    cache_read_input_tokens: usage.cache_read_input_tokens,
-                    cache_creation_input_tokens: usage.cache_creation_input_tokens,
-                    output_tokens: usage.output_tokens,
-                })
-            }
-            ManagedDialect::Openai | ManagedDialect::Ollama => {
-                let Envelope { usage } = serde_json::from_slice::<Envelope<ChatUsage>>(raw).ok()?;
-                let details = usage.prompt_tokens_details.unwrap_or_default();
-                Some(Self {
-                    input_tokens: usage
-                        .prompt_tokens
-                        .checked_sub(details.cached_tokens)?
-                        .checked_sub(details.cache_write_tokens)?,
-                    cache_read_input_tokens: details.cached_tokens,
-                    cache_creation_input_tokens: details.cache_write_tokens,
-                    output_tokens: usage.completion_tokens,
-                })
-            }
-        }
-    }
-
-    fn add(&mut self, other: &Self) {
-        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
-        self.cache_read_input_tokens = self
-            .cache_read_input_tokens
-            .saturating_add(other.cache_read_input_tokens);
-        self.cache_creation_input_tokens = self
-            .cache_creation_input_tokens
-            .saturating_add(other.cache_creation_input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
-    }
-
-    fn json(&self) -> Value {
-        let prompt = self
-            .input_tokens
-            .saturating_add(self.cache_read_input_tokens)
-            .saturating_add(self.cache_creation_input_tokens);
-        json!({
-            "prompt_tokens": prompt, "completion_tokens":self.output_tokens,
-            "total_tokens":prompt.saturating_add(self.output_tokens),
-            "prompt_tokens_details":{"cached_tokens": self.cache_read_input_tokens},
-        })
-    }
-}
-
-#[derive(Deserialize)]
-struct NativeUsage {
-    input_tokens: u64,
-    #[serde(default)]
-    cache_read_input_tokens: u64,
-    #[serde(default)]
-    cache_creation_input_tokens: u64,
-    output_tokens: u64,
-}
-
-#[derive(Deserialize)]
-struct NativeAnswer {
-    id: String,
-    model: String,
-    content: Vec<NativeBlock>,
-    stop_reason: String,
-    usage: Usage,
-}
-
-#[derive(Deserialize)]
-struct NativeBlock {
-    #[serde(rename = "type")]
-    kind: String,
-    text: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ChatAnswer {
-    id: String,
-    model: String,
-    created: Option<u64>,
-    choices: Vec<ChatChoice>,
-    usage: Option<LegacyChatUsage>,
-}
-
-#[derive(Deserialize)]
-struct ChatChoice {
-    finish_reason: String,
-    message: ChatMessage,
-}
-
-#[derive(Deserialize)]
-struct ChatMessage {
-    content: Option<String>,
-    refusal: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct LegacyChatUsage {
-    prompt_tokens: u64,
-    completion_tokens: u64,
-    prompt_tokens_details: Option<CachedTokens>,
-}
-
-#[derive(Deserialize)]
-struct ChatUsage {
-    prompt_tokens: u64,
-    completion_tokens: u64,
-    prompt_tokens_details: Option<ChatUsageDetails>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct ChatUsageDetails {
-    cached_tokens: u64,
-    cache_write_tokens: u64,
-}
-
-#[derive(Deserialize)]
-struct CachedTokens {
-    cached_tokens: u64,
-}
-
-struct Answer {
-    id: String,
-    model: String,
-    created: Option<u64>,
-    text: String,
-    refusal: Option<String>,
-    finish_reason: &'static str,
-    usage: Usage,
-}
-
-impl Answer {
-    fn decode(dialect: ManagedDialect, raw: &[u8]) -> Result<Self, Failure> {
-        if dialect == ManagedDialect::Anthropic {
-            let answer: NativeAnswer = serde_json::from_slice(raw).map_err(|_| protocol())?;
-            let finish_reason = match answer.stop_reason.as_str() {
-                "end_turn" | "stop_sequence" => "stop",
-                "max_tokens" | "model_context_window_exceeded" => "length",
-                "refusal" => "content_filter",
-                _ => return Err(protocol()),
-            };
-            let text = answer
-                .content
-                .into_iter()
-                .filter(|part| part.kind == "text")
-                .filter_map(|part| part.text)
-                .collect::<String>();
-            let (text, refusal) = if finish_reason == "content_filter" {
-                (String::new(), Some(text))
-            } else {
-                (text, None)
-            };
-            return Ok(Self {
-                id: answer.id,
-                model: answer.model,
-                created: None,
-                text,
-                refusal,
-                finish_reason,
-                usage: answer.usage,
-            });
-        }
-
-        let mut answer: ChatAnswer = serde_json::from_slice(raw).map_err(|_| protocol())?;
-        if answer.choices.len() != 1 {
-            return Err(protocol());
-        }
-        let choice = answer.choices.pop().expect("one managed completion choice");
-        let refusal = choice.message.refusal.filter(|text| !text.is_empty());
-        let finish_reason = match (refusal.is_some(), choice.finish_reason.as_str()) {
-            (true, _) | (_, "content_filter") => "content_filter",
-            (false, "stop") => "stop",
-            (false, "length") => "length",
-            _ => return Err(protocol()),
-        };
-        let text = if finish_reason == "content_filter" {
-            String::new()
-        } else {
-            choice.message.content.ok_or_else(protocol)?
-        };
-        let usage = answer.usage.unwrap_or_default();
-        let cached = usage
-            .prompt_tokens_details
-            .map_or(0, |details| details.cached_tokens)
-            .min(usage.prompt_tokens);
-        Ok(Self {
-            id: answer.id,
-            model: answer.model,
-            created: answer.created,
-            text,
-            refusal,
-            finish_reason,
-            usage: Usage {
-                input_tokens: usage.prompt_tokens - cached,
-                cache_read_input_tokens: cached,
-                cache_creation_input_tokens: 0,
-                output_tokens: usage.completion_tokens,
-            },
-        })
-    }
-
-    fn response(
-        &self,
-        content: Option<&str>,
-        usage: Usage,
-        upstream_headers: &HeaderMap,
-    ) -> Response {
-        let created = self.created.unwrap_or_else(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-        });
-        let body = json!({
-            "id":self.id, "model":self.model, "object":"chat.completion", "created":created,
-            "choices":[{"index":0, "finish_reason":self.finish_reason,
-                "message":{"role":"assistant", "content":content, "refusal":self.refusal}}],
-            "usage":usage.json(),
-        });
-        let mut response = Response::new(Body::from(body.to_string()));
-        for (name, value) in upstream_headers {
-            if matches!(name.as_str(), "request-id" | "x-request-id")
-                || name.as_str().starts_with("anthropic-ratelimit-")
-                || name.as_str().starts_with("x-ratelimit-")
-            {
-                response.headers_mut().append(name, value.clone());
-            }
-        }
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        response
-    }
-}
-
 fn truncate(text: &str) -> &str {
     &text[..text.floor_char_boundary(MAX_REPAIR_TEXT.min(text.len()))]
 }
@@ -927,6 +749,58 @@ fn reached(status: StatusCode, code: &'static str, message: &'static str) -> Fai
         reached: "true",
         retry_after: None,
     }
+}
+
+const STREAM: &str = "Managed chat requires stream=false.";
+const TOOLS: &str = "Managed chat does not support tools.";
+const TOOL_CHOICE: &str = "Managed chat does not support tool_choice.";
+const FUNCTIONS: &str = "Managed chat does not support functions.";
+const FUNCTION_CALL: &str = "Managed chat does not support function_call.";
+const N_COUNT: &str = "Managed chat requires n=1.";
+const TOKEN_CONFLICT: &str = "Use one token ceiling or provide matching values.";
+const MAX_COMPLETION: &str = "max_completion_tokens must be an integer from 1 to 32768.";
+const MAX_LEGACY: &str = "max_tokens must be an integer from 1 to 32768.";
+const SCHEMA_MISSING: &str = "Provide a JSON Schema in response_format.json_schema.schema.";
+const SCHEMA_SIZE: &str = "The serialized JSON Schema exceeds 65536 bytes.";
+const SCHEMA_REFERENCE: &str = "Use offline references within the supplied JSON Schema.";
+const SCHEMA_COMPILE: &str = "The requested JSON Schema could not be compiled offline.";
+
+fn invalid(message: &'static str) -> Failure {
+    local(
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "unsupported_content",
+        message,
+    )
+}
+
+fn schema_error(message: &'static str) -> Failure {
+    local(
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "schema_invalid",
+        message,
+    )
+}
+
+/// Every path and detail is static, including on unknown or unsupported keys.
+pub fn error_details(error: &Failure) -> Option<Value> {
+    const SCHEMA: &str = "response_format.json_schema.schema";
+    let (param, reason) = match error.message {
+        N_COUNT => ("n", "single_answer"),
+        STREAM => ("stream", "non_streaming_only"),
+        TOOLS => ("tools", "unsupported"),
+        TOOL_CHOICE => ("tool_choice", "unsupported"),
+        FUNCTIONS => ("functions", "unsupported"),
+        FUNCTION_CALL => ("function_call", "unsupported"),
+        TOKEN_CONFLICT => ("max_completion_tokens", "conflicting_limits"),
+        MAX_COMPLETION => ("max_completion_tokens", "out_of_range"),
+        MAX_LEGACY => ("max_tokens", "out_of_range"),
+        SCHEMA_MISSING => (SCHEMA, "schema_missing"),
+        SCHEMA_SIZE => (SCHEMA, "schema_too_large"),
+        SCHEMA_REFERENCE => (SCHEMA, "external_reference"),
+        SCHEMA_COMPILE => (SCHEMA, "schema_compile_error"),
+        _ => return None,
+    };
+    Some(json!({"param":param,"detail_code":reason}))
 }
 
 fn unsupported() -> Failure {
@@ -983,7 +857,7 @@ mod tests {
             br#"{"usage":{"prompt_tokens":2,"completion_tokens":1}}"#,
         );
         assert_eq!(report.known_attempts, 4);
-        assert_eq!(report.usage_tokens(), [7, 7, 5, 7]);
+        assert_eq!(report.usage, Units::from([7, 7, 5, 7]).tokens);
     }
 
     #[test]
@@ -1008,7 +882,7 @@ mod tests {
             report.record_usage(ManagedDialect::Anthropic, raw);
         }
         assert_eq!(report.known_attempts, 0);
-        assert_eq!(report.usage_tokens(), [0; 4]);
+        assert_eq!(report.usage, Tokens::default());
     }
 
     #[test]
@@ -1019,6 +893,160 @@ mod tests {
             .unwrap_or_else(|_| panic!("OpenAI completion should decode without usage"));
         assert_eq!(answer.text, "ok");
         assert_eq!(answer.usage.json()["total_tokens"], 0);
-        assert!(Usage::reported(ManagedDialect::Openai, raw).is_none());
+        assert!(native_usage::reported(ManagedDialect::Openai.upstream_surface(), raw).is_none());
+    }
+}
+
+#[cfg(test)]
+mod request_contract {
+    use super::*;
+
+    fn settings() -> ManagedSettings {
+        ManagedSettings {
+            dialect: ManagedDialect::Openai,
+            structured_modes: vec![StructuredMode::Native, StructuredMode::Prompt],
+            validation_retries: 1,
+            default_max_tokens: 8192,
+            max_token_field: None,
+        }
+    }
+
+    fn input(fields: Value) -> Vec<u8> {
+        let mut request = json!({"messages":[{"role":"user","content":"private sample"}]});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        request.to_string().into_bytes()
+    }
+
+    #[test]
+    fn plain_encoding_preserves_body_and_uses_one_provider_limit() {
+        for (dialect, field) in [
+            (ManagedDialect::Openai, "max_completion_tokens"),
+            (ManagedDialect::Anthropic, "max_tokens"),
+            (ManagedDialect::Ollama, "max_tokens"),
+        ] {
+            let client = ManagedSettings {
+                dialect,
+                ..settings()
+            };
+            for kib in [64, 900] {
+                let content = "x".repeat(kib * 1024);
+                let body =
+                    input(json!({"messages":[{"role":"user","content":content}], "max_tokens":10}));
+                let prepared = prepare(&body, "pin", &client).ok().unwrap();
+                let encoded = prepared.encode(None).ok().unwrap();
+                let bytes = encoded.body.as_bytes().unwrap();
+                assert_eq!(bytes, serde_json::to_vec(&prepared.request).unwrap());
+                let json: Value = serde_json::from_slice(bytes).unwrap();
+                assert_eq!(json[field], 10);
+                assert!(
+                    json.get("max_tokens").is_some() ^ json.get("max_completion_tokens").is_some()
+                );
+                assert_eq!(json["messages"][0]["content"], content);
+            }
+        }
+    }
+
+    #[test]
+    fn preparation_errors_only_expose_whitelisted_parameters() {
+        for (fields, param) in [
+            (
+                json!({"max_tokens":10,"max_completion_tokens":20}),
+                "max_completion_tokens",
+            ),
+            (json!({"max_tokens":0}), "max_tokens"),
+            (
+                json!({"max_completion_tokens":32769}),
+                "max_completion_tokens",
+            ),
+            (json!({"stream":true}), "stream"),
+            (json!({"n":2}), "n"),
+            (json!({"tools":[{"name":"private tool"}]}), "tools"),
+            (json!({"tool_choice":"auto"}), "tool_choice"),
+        ] {
+            let error = prepare(&input(fields), "pin", &settings()).err().unwrap();
+            let details = error_details(&error).unwrap();
+            assert_eq!(details["param"], param);
+            assert!(!details.to_string().contains("private"));
+            assert_eq!(error.reached, "false");
+        }
+        for (schema, reason) in [
+            (json!({}), "schema_missing"),
+            (
+                json!({"schema":{"description":"x".repeat(66000)}}),
+                "schema_too_large",
+            ),
+            (
+                json!({"schema":{"$ref":"https://example.invalid/private"}}),
+                "external_reference",
+            ),
+            (
+                json!({"schema":{"type":"not-valid"}}),
+                "schema_compile_error",
+            ),
+        ] {
+            let error = prepare(
+                &input(json!({"response_format":{"type":"json_schema","json_schema":schema}})),
+                "pin",
+                &settings(),
+            )
+            .err()
+            .unwrap();
+            let details = error_details(&error).unwrap();
+            assert_eq!(details["detail_code"], reason);
+            assert_eq!(error.code, "schema_invalid");
+            assert!(!details.to_string().contains("private"));
+        }
+    }
+
+    #[test]
+    fn plan_reflects_mode_sequence_repairs_and_compatible_limits() {
+        let body = input(
+            json!({"max_tokens":10,"max_completion_tokens":10,"response_format":{
+            "type":"json_schema","json_schema":{"schema":{"type":"object","properties":{},"additionalProperties":false}}}}),
+        );
+        let p = prepare(&body, "pin", &settings()).ok().unwrap();
+        assert_eq!(p.plan(false)["modes"], json!(["native", "prompt"]));
+        assert_eq!(p.plan(false)["max_attempts"], 3);
+        assert_eq!(p.plan(true)["modes"], json!(["native"]));
+        assert_eq!(p.plan(true)["max_attempts"], 1);
+        assert!(!p.plan(false).to_string().contains("private"));
+        let mut compatible = settings();
+        compatible.dialect = ManagedDialect::Compatible;
+        compatible.structured_modes = vec![StructuredMode::Prompt];
+        for field in ["max_tokens", "max_completion_tokens"] {
+            compatible.max_token_field = Some(field);
+            let p = prepare(&body, "pin", &compatible).ok().unwrap();
+            assert_eq!(p.plan(false)["max_attempts"], 2);
+            assert_eq!(p.plan(false)["token_field"], field);
+            assert_eq!(p.request[field], 10);
+        }
+        let plain = prepare(&input(json!({})), "pin", &settings()).ok().unwrap();
+        assert_eq!(plain.plan(false)["max_attempts"], 1);
+        assert_eq!(plain.plan(false)["max_tokens"], 8192);
+    }
+}
+
+#[cfg(test)]
+mod multilingual {
+    use super::*;
+
+    #[test]
+    fn managed_text_preserves_unicode_and_truncates_only_between_characters() {
+        let text = "Résumé · cafe\u{301} · قائمة · 🎤";
+        let translated = translate_content(Value::String(text.to_owned()), false)
+            .ok()
+            .unwrap();
+        assert_eq!(translated, text);
+        for padding in 0..4 {
+            let prefix = "a".repeat(MAX_REPAIR_TEXT - padding);
+            let input = format!("{prefix}🎤{text}");
+            let clipped = truncate(&input);
+            assert_eq!(clipped, prefix);
+            assert!(clipped.len() <= MAX_REPAIR_TEXT);
+            assert_eq!(std::str::from_utf8(clipped.as_bytes()).unwrap(), clipped);
+        }
     }
 }

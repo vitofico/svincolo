@@ -160,7 +160,8 @@ class CostReportTest(unittest.TestCase):
         page = self.run_report(events, html=True)
         self.assertEqual(page.returncode, 0, page.stderr)
         export = re.search(r'download="svincolo-2026-11.tsv" href="data:text/tab-separated-values;base64,([^"]+)"', page.stdout)
-        self.assertIsNotNone(export)
+        if export is None:
+            self.fail("Missing downloadable TSV in dashboard")
         self.assertEqual(base64.b64decode(export.group(1)).decode(), report.stdout)
         self.assertIn("2,100 input", page.stdout)
         self.assertIn('100.0%<span class="sr"> of known spend', page.stdout)
@@ -284,3 +285,50 @@ class CostReportTest(unittest.TestCase):
         invalid = self.run_report()
         self.assertEqual(invalid.returncode, 2)
         self.assertIn("invalid rates for cloud/model on 2026-11-01", invalid.stderr)
+
+    def test_share_denominators_and_visible_estimates(self):
+        cases = [
+            ("", "No activity"),
+            (jsonl(usage("one",known_attempts=0)), "Cost unknown"),
+            (jsonl(usage("one",provider="local",input_tokens=5)), "$0.00 · No fees"),
+            (jsonl(usage("one",provider="missing",input_tokens=5)), "Pricing incomplete"),
+        ]
+        for data, caption in cases:
+            page = self.run_report(data, html=True)
+            self.assertEqual(page.returncode,0,page.stderr)
+            self.assertIn(f'class="amount">{caption}</div>',page.stdout)
+            self.assertIn("Calls by API",page.stdout)
+            self.assertNotIn("of known spend",page.stdout)
+            if data:
+                self.assertIn('100.0%<span class="sr"> of calls',page.stdout)
+                self.assertIn("Estimated USD",page.stdout)
+
+    def test_gap_templates_and_row_filters(self):
+        page = self.run_report(jsonl(
+            usage("one",input_tokens=1,provider="missing",caller="first"),
+            usage("two",NOVEMBER_2,input_tokens=1,provider="missing",caller="second"),
+            usage("three",known_attempts=0,caller="third"),
+            usage("four",event="native_usage",surface="chat",input_tokens=1)),
+            html=True)
+        self.assertEqual(page.returncode,0,page.stderr)
+        self.assertIn('id="app-filters"',page.stdout)
+        self.assertIn('data-coverage="partial"',page.stdout)
+        self.assertIn('data-coverage="complete"',page.stdout)
+        self.assertIn('Raw Chat Completions',page.stdout)
+        self.assertIn("since 2026-11-01",page.stdout)
+        self.assertIn("2 requests with pricing gaps",page.stdout)
+        self.assertEqual(page.stdout.count('Rate template for model'),1)
+        self.assertIn('name="coverage"',page.stdout)
+
+    def test_live_slots_survive_header_restructure(self):
+        from datetime import date, datetime, timezone
+        import runpy
+        renderer=runpy.run_path(str(SCRIPT))
+        report=self.run_report(jsonl(usage("one",input_tokens=50)),html=True)
+        self.assertEqual(report.returncode,0,report.stderr)
+        page=renderer["render_live"](report.stdout.replace("</header>","</div>"),
+            date(2026,11,1),date(2026,11,3),"Last refreshed",False,["<price>"],"/edit",
+            refreshed_at=datetime.fromtimestamp(NOVEMBER_1,timezone.utc))
+        for value in ('value="2026-11-01"','value="2026-11-03"','&lt;price&gt;', 'data-snapshot="1793491200"', 'href="/edit"'):
+            self.assertIn(value,page)
+        self.assertNotIn("<!--live-",page)

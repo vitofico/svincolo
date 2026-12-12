@@ -1,4 +1,6 @@
-use std::collections::{HashMap, HashSet};
+mod capabilities;
+use capabilities::{Capability, Contract, Embedding, ProviderProfile};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -21,13 +23,17 @@ pub struct Config {
     pub listen: SocketAddr,
     pub local_only: bool,
     pub max_body_bytes: usize,
+    pub incremental_uploads: bool,
     pub max_buffered_bytes: usize,
     pub max_in_flight: usize,
     pub max_connections: usize,
     pub drain_delay_s: u64,
     pub grace_s: u64,
-    pub routes: HashMap<String, Route>,
+    // Catalog traversal and cursor comparisons use this same ID order.
+    pub routes: BTreeMap<String, Route>,
     pub callers: Vec<Caller>,
+    pub warnings: Vec<String>,
+    pub disabled_routes: Vec<String>,
 }
 
 pub struct Route {
@@ -37,7 +43,15 @@ pub struct Route {
     pub upstream_model: String,
     pub discover: bool,
     pub revision: String,
+    pub capability_revision: String,
     pub managed: Option<ManagedSettings>,
+    pub region: Option<String>,
+    pub service_tier: Option<String>,
+    pub max_images: Option<u32>,
+    pub image_sizes: Vec<String>,
+    pub max_audio_bytes: Option<usize>,
+    pub capabilities: BTreeMap<Surface, BTreeMap<Capability, bool>>,
+    pub embedding: Option<Embedding>,
 }
 
 #[derive(Debug)]
@@ -46,6 +60,7 @@ pub struct ManagedSettings {
     pub structured_modes: Vec<StructuredMode>,
     pub validation_retries: u8,
     pub default_max_tokens: u32,
+    pub max_token_field: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,13 +68,14 @@ pub enum ManagedDialect {
     Anthropic,
     Openai,
     Ollama,
+    Compatible,
 }
 
 impl ManagedDialect {
     pub const fn upstream_surface(self) -> Surface {
         match self {
             Self::Anthropic => Surface::Messages,
-            Self::Openai | Self::Ollama => Surface::Chat,
+            Self::Openai | Self::Ollama | Self::Compatible => Surface::Chat,
         }
     }
 }
@@ -89,6 +105,12 @@ pub struct Upstream {
     pub credential: Option<(HeaderName, HeaderValue)>,
     pub max_concurrent: Option<usize>,
     pub requests_per_minute: Option<NonZeroU32>,
+    pub burst: Option<NonZeroU32>,
+    profile: ProviderProfile,
+    max_token_field: Option<&'static str>,
+    pub request_timeout_ms: u64,
+    pub background_aging_ms: Option<u64>,
+    pub max_concurrent_retries: Option<usize>,
     pub queue_limit: usize,
     pub max_wait_ms: u64,
 }
@@ -112,7 +134,8 @@ impl Upstream {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "snake_case")]
 pub enum Surface {
     Chat,
     Messages,
@@ -131,15 +154,6 @@ impl Surface {
             Self::Embeddings => "embeddings",
             Self::Transcriptions => "transcriptions",
             Self::Images => "images",
-        }
-    }
-
-    fn compatible_with(self, kind: UpstreamKind) -> bool {
-        match self {
-            Self::Messages => matches!(kind, UpstreamKind::Anthropic),
-            // Ollama's OpenAI-compatible API documents no images endpoint.
-            Self::Images => matches!(kind, UpstreamKind::Openai | UpstreamKind::OpenaiCompatible),
-            _ => !matches!(kind, UpstreamKind::Anthropic),
         }
     }
 }
@@ -164,10 +178,12 @@ pub struct Caller {
     pub name: String,
     pub max_concurrent: Option<usize>,
     pub requests_per_minute: Option<NonZeroU32>,
+    pub burst: Option<NonZeroU32>,
     pub over_limit: OverLimit,
     pub priority: Priority,
     token_hashes: Vec<[u8; 32]>,
     routes: HashSet<String>,
+    surface_grants: HashMap<String, Vec<Surface>>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -190,6 +206,14 @@ impl Caller {
     pub fn permits(&self, model: &str) -> bool {
         self.routes.contains("*") || self.routes.contains(model)
     }
+
+    pub fn permits_surface(&self, name: &str, surface: Surface) -> bool {
+        self.permits(name)
+            && self
+                .surface_grants
+                .get(name)
+                .is_none_or(|allowed| allowed.contains(&surface))
+    }
 }
 
 #[derive(Deserialize)]
@@ -204,6 +228,8 @@ struct FileConfig {
     route: Vec<RouteConfig>,
     #[serde(default)]
     caller: Vec<CallerConfig>,
+    #[serde(default)]
+    contract: Vec<Contract>,
 }
 
 #[derive(Deserialize)]
@@ -213,6 +239,7 @@ struct ServerConfig {
     local_only: bool,
     discover_by_default: bool,
     max_body_bytes: usize,
+    incremental_uploads: bool,
     max_buffered_bytes: usize,
     max_in_flight: usize,
     max_connections: Option<usize>,
@@ -227,6 +254,7 @@ impl Default for ServerConfig {
             local_only: false,
             discover_by_default: true,
             max_body_bytes: 16 * MIB,
+            incremental_uploads: false,
             max_buffered_bytes: 128 * MIB,
             max_in_flight: 64,
             max_connections: None,
@@ -251,6 +279,12 @@ struct UpstreamConfig {
     key_env: Option<String>,
     max_concurrent: Option<usize>,
     requests_per_minute: Option<NonZeroU32>,
+    burst: Option<NonZeroU32>,
+    request_timeout_ms: Option<u64>,
+    background_aging_ms: Option<u64>,
+    max_concurrent_retries: Option<usize>,
+    managed_profile: Option<CompatibleProfile>,
+    max_token_field: Option<TokenField>,
     queue_limit: Option<usize>,
     max_wait_ms: Option<u64>,
     #[serde(default)]
@@ -264,6 +298,19 @@ enum UpstreamKind {
     OpenaiCompatible,
     Ollama,
     Anthropic,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CompatibleProfile {
+    Prompt,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TokenField {
+    MaxTokens,
+    MaxCompletionTokens,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -286,13 +333,23 @@ struct RouteConfig {
     structured_modes: Option<Vec<StructuredMode>>,
     validation_retries: Option<u8>,
     default_max_tokens: Option<u32>,
+    region: Option<String>,
+    service_tier: Option<String>,
+    max_images: Option<u32>,
+    #[serde(default)]
+    image_sizes: Vec<String>,
+    max_audio_bytes: Option<usize>,
+    #[serde(default)]
+    capabilities: BTreeMap<Surface, BTreeMap<Capability, bool>>,
+    embedding: Option<Embedding>,
 }
 
 impl RouteConfig {
     fn managed_settings(
         &self,
-        kind: UpstreamKind,
+        upstream: &Upstream,
         location: &str,
+        warnings: &mut Vec<String>,
     ) -> Result<Option<ManagedSettings>, String> {
         if !matches!(self.surfaces.chat, Some(ChatMode::Managed)) {
             if self.structured_modes.is_some()
@@ -305,23 +362,13 @@ impl RouteConfig {
             }
             return Ok(None);
         }
-        let dialect = match kind {
-            UpstreamKind::Anthropic => ManagedDialect::Anthropic,
-            UpstreamKind::Openai => ManagedDialect::Openai,
-            UpstreamKind::Ollama => ManagedDialect::Ollama,
-            UpstreamKind::OpenaiCompatible => {
-                return Err(format!(
-                    "{location}.surfaces managed chat requires an Anthropic, OpenAI or Ollama upstream"
-                ));
-            }
-        };
-        let structured_modes = self
+        let dialect = upstream.profile.managed.ok_or_else(|| format!(
+            "{location}.surfaces managed chat on openai_compatible requires managed_profile = 'prompt'"
+        ))?;
+        let mut structured_modes = self
             .structured_modes
             .clone()
-            .unwrap_or_else(|| match dialect {
-                ManagedDialect::Ollama => vec![StructuredMode::Prompt],
-                _ => vec![StructuredMode::Native, StructuredMode::Prompt],
-            });
+            .unwrap_or_else(|| upstream.profile.modes.to_vec());
         if structured_modes.is_empty()
             || structured_modes.len() > 2
             || (structured_modes.len() == 2 && structured_modes[0] == structured_modes[1])
@@ -338,6 +385,15 @@ impl RouteConfig {
                 "{location}.structured_modes for Ollama cloud must use prompt mode"
             ));
         }
+        if dialect == ManagedDialect::Compatible && structured_modes != [StructuredMode::Prompt] {
+            return Err(format!(
+                "{location}.structured_modes must be ['prompt'] for this profile"
+            ));
+        }
+        if structured_modes == [StructuredMode::Prompt, StructuredMode::Native] {
+            warnings.push(format!("{location}.structured_modes uses prompt first. Native is unreachable, use ['prompt']"));
+            structured_modes.pop();
+        }
         let validation_retries = self.validation_retries.unwrap_or(0);
         if validation_retries > 1 {
             return Err(format!("{location}.validation_retries must be 0 or 1"));
@@ -353,6 +409,7 @@ impl RouteConfig {
             structured_modes,
             validation_retries,
             default_max_tokens,
+            max_token_field: upstream.max_token_field,
         }))
     }
 }
@@ -402,9 +459,12 @@ enum RawMode {
 struct CallerConfig {
     name: String,
     key_file: PathBuf,
-    routes: Vec<String>,
+    routes: Option<Vec<String>>,
+    #[serde(default)]
+    surface_grants: HashMap<String, Vec<Surface>>,
     max_concurrent: Option<usize>,
     requests_per_minute: Option<NonZeroU32>,
+    burst: Option<NonZeroU32>,
     #[serde(default)]
     over_limit: OverLimit,
     #[serde(default)]
@@ -418,6 +478,13 @@ impl Config {
     }
 
     pub fn load_snapshot(path: &Path) -> Result<(Self, FileInputs), String> {
+        Self::load_candidate(path, &mut None)
+    }
+
+    pub fn load_candidate(
+        path: &Path,
+        attempted: &mut Option<String>,
+    ) -> Result<(Self, FileInputs), String> {
         let directory = path.parent().unwrap_or_else(|| Path::new(""));
         let mut inputs = FileInputs {
             generation: directory.join("..data"),
@@ -425,6 +492,7 @@ impl Config {
         };
         inputs.target = std::fs::read_link(&inputs.generation).ok();
         let text = inputs.read(path).map_err(|_| "could not read config")?;
+        *attempted = inputs.digest(path);
         let config = Self::compile(&text, directory, &mut inputs)?;
         if inputs.changed() {
             return Err("configuration files changed while loading".into());
@@ -488,6 +556,7 @@ impl Config {
             return Err("server.listen must be loopback when no callers are configured".into());
         }
 
+        let mut warnings = Vec::new();
         let mut upstreams = HashMap::new();
         let mut disabled = HashSet::new();
         for (index, mut upstream) in input.upstream.into_iter().enumerate() {
@@ -505,10 +574,20 @@ impl Config {
             }
             let allow_plain_http = upstream.allow_plain_http;
             let compiled = Arc::new(upstream.compile(directory, &location, inputs)?);
+            if compiled.queue_limit > 0 {
+                if compiled.max_wait_ms == 0 {
+                    warnings.push(format!(
+                        "{location} queue_limit is ineffective with max_wait_ms = 0"
+                    ));
+                }
+                if server.max_body_bytes == server.max_buffered_bytes {
+                    warnings.push(format!("{location} has zero queue byte budget. Raise server.max_buffered_bytes above max_body_bytes"));
+                }
+            }
             upstreams.insert(name, (compiled, allow_plain_http));
         }
 
-        let mut routes = HashMap::new();
+        let mut routes = BTreeMap::new();
         for (index, route) in input.route.into_iter().enumerate() {
             let location = format!("route[{}]", index + 1);
             if !valid_name(&route.name) || routes.contains_key(&route.name) {
@@ -520,10 +599,16 @@ impl Config {
                 ));
             };
             let surfaces = route.surfaces.enabled();
-            let managed = route.managed_settings(upstream.kind, &location)?;
+            let managed = route.managed_settings(upstream, &location, &mut warnings)?;
+            if managed.is_some()
+                && server.max_buffered_bytes <= crate::managed::WORK_RESERVATION as usize
+            {
+                warnings.push(format!("{location} managed work cannot fit in server.max_buffered_bytes, allow more than 4194304 bytes"));
+            }
+            route.validate_properties(&surfaces, server.max_body_bytes, &location)?;
             if surfaces.is_empty()
                 || surfaces.iter().any(|surface| {
-                    !surface.compatible_with(upstream.kind)
+                    !upstream.profile.raw.contains(surface)
                         && !(*surface == Surface::Chat && managed.is_some())
                 })
             {
@@ -557,6 +642,19 @@ impl Config {
                 &surfaces,
                 managed.as_ref().map(|settings| settings.dialect),
             );
+            let capabilities =
+                route.effective_capabilities(&surfaces, managed.is_some(), &location)?;
+            let mut capabilities_hash = Sha256::new();
+            capabilities_hash.update(b"svincolo-capabilities-v1");
+            capabilities_hash.update(revision.as_bytes());
+            for (surface, fields) in &capabilities {
+                capabilities_hash.update(surface.as_str());
+                capabilities_hash
+                    .update(serde_json::to_vec(fields).expect("serializable declarations"));
+            }
+            capabilities_hash
+                .update(serde_json::to_vec(&route.embedding).expect("serializable embedding"));
+            let capability_revision = format_revision(capabilities_hash.finalize().into());
             let upstream_model = route.upstream_model.unwrap_or_else(|| route.name.clone());
             routes.insert(
                 route.name,
@@ -568,6 +666,14 @@ impl Config {
                     discover: route.discover.unwrap_or(server.discover_by_default),
                     revision,
                     managed,
+                    region: route.region,
+                    service_tier: route.service_tier,
+                    max_images: route.max_images,
+                    image_sizes: route.image_sizes,
+                    max_audio_bytes: route.max_audio_bytes,
+                    capabilities,
+                    capability_revision,
+                    embedding: route.embedding,
                 },
             );
         }
@@ -580,7 +686,10 @@ impl Config {
             if !valid_name(&caller.name) || !caller_names.insert(caller.name.clone()) {
                 return Err(format!("{location}.name must be a unique identifier"));
             }
-            let permitted: HashSet<_> = caller.routes.into_iter().collect();
+            let permitted: HashSet<_> = caller.routes.unwrap_or_else(|| {
+                warnings.push(format!("{location} omits routes and permits all current and future routes. Use ['*'] to express this explicitly or list allowed routes"));
+                vec!["*".to_owned()]
+            }).into_iter().collect();
             if permitted.is_empty()
                 || (permitted.contains("*") && permitted.len() != 1)
                 || (!permitted.contains("*") && permitted.iter().any(|r| !routes.contains_key(r)))
@@ -588,6 +697,18 @@ impl Config {
                 return Err(format!(
                     "{location}.routes must list configured routes or just '*'"
                 ));
+            }
+            for (name, grant) in &caller.surface_grants {
+                if !(permitted.contains("*") || permitted.contains(name))
+                    || grant.is_empty()
+                    || !routes.get(name).is_some_and(|route| {
+                        grant.iter().all(|surface| route.surfaces.contains(surface))
+                    })
+                {
+                    return Err(format!(
+                        "{location}.surface_grants must narrow permitted routes to a nonempty subset of their APIs"
+                    ));
+                }
             }
             let tokens = inputs
                 .read(&directory.join(caller.key_file))
@@ -616,6 +737,8 @@ impl Config {
                 name: caller.name,
                 max_concurrent: validate_concurrency(caller.max_concurrent, &location)?,
                 requests_per_minute: caller.requests_per_minute,
+                burst: validate_burst(caller.burst, caller.requests_per_minute, &location)?,
+                surface_grants: caller.surface_grants,
                 over_limit: caller.over_limit,
                 priority: caller.priority,
                 token_hashes,
@@ -625,11 +748,23 @@ impl Config {
 
         // Check caller permissions against the declared routes before omitting
         // disabled upstreams from the table shared by discovery and dispatch.
-        routes.retain(|_, route| !disabled.contains(&route.upstream.name));
+        let mut disabled_routes = Vec::new();
+        routes.retain(|name, route| {
+            if disabled.contains(&route.upstream.name) {
+                disabled_routes.push(name.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for (index, contract) in input.contract.iter().enumerate() {
+            contract.validate(&routes, index + 1)?;
+        }
         Ok(Self {
             listen: server.listen,
             local_only: server.local_only,
             max_body_bytes: server.max_body_bytes,
+            incremental_uploads: server.incremental_uploads,
             max_buffered_bytes: server.max_buffered_bytes,
             max_in_flight: server.max_in_flight,
             max_connections,
@@ -637,6 +772,8 @@ impl Config {
             grace_s: server.grace_s,
             routes,
             callers,
+            disabled_routes,
+            warnings,
         })
     }
 
@@ -667,6 +804,10 @@ pub struct FileInputs {
 }
 
 impl FileInputs {
+    pub fn digest(&self, path: &Path) -> Option<String> {
+        self.digests.get(path).copied().map(format_revision)
+    }
+
     fn read(&mut self, path: &Path) -> std::io::Result<String> {
         let text = std::fs::read_to_string(path)?;
         let digest = Sha256::digest(text.as_bytes()).into();
@@ -745,12 +886,9 @@ impl UpstreamConfig {
         };
 
         let has_key = self.key_file.is_some() || self.key_env.is_some();
-        let auth = self.auth.unwrap_or(match self.kind {
-            UpstreamKind::Openai => Auth::Bearer,
-            UpstreamKind::Anthropic => Auth::XApiKey,
-            UpstreamKind::OpenaiCompatible if has_key => Auth::Bearer,
-            UpstreamKind::OpenaiCompatible | UpstreamKind::Ollama => Auth::None,
-        });
+        let profile =
+            ProviderProfile::for_kind(self.kind, self.managed_profile, has_key, location)?;
+        let auth = self.auth.unwrap_or(profile.auth);
         let credential = match (auth, self.key_file, self.key_env) {
             (_, Some(_), Some(_)) => {
                 return Err(format!(
@@ -821,7 +959,45 @@ impl UpstreamConfig {
                 "{location}.max_wait_ms must be between 0 and 30000"
             ));
         }
+        let request_timeout_ms = self.request_timeout_ms.unwrap_or(300_000);
+        if !(1..=3_600_000).contains(&request_timeout_ms) {
+            return Err(format!(
+                "{location}.request_timeout_ms must be between 1 and 3600000"
+            ));
+        }
+        if self
+            .max_concurrent_retries
+            .is_some_and(|n| n > MAX_CONCURRENCY)
+        {
+            return Err(format!(
+                "{location}.max_concurrent_retries must be between 0 and {MAX_CONCURRENCY}"
+            ));
+        }
+        let max_token_field = match (self.managed_profile, self.max_token_field) {
+            (None, Some(_)) => {
+                return Err(format!(
+                    "{location}.max_token_field requires managed_profile"
+                ));
+            }
+            (None, None) => None,
+            (Some(_), Some(TokenField::MaxCompletionTokens)) => Some("max_completion_tokens"),
+            (Some(_), _) => Some("max_tokens"),
+        };
+        if self
+            .background_aging_ms
+            .is_some_and(|age| !(1..=30_000).contains(&age))
+        {
+            return Err(format!(
+                "{location}.background_aging_ms must be between 1 and 30000"
+            ));
+        }
         Ok(Upstream {
+            background_aging_ms: self.background_aging_ms,
+            profile,
+            max_token_field,
+            request_timeout_ms,
+            max_concurrent_retries: self.max_concurrent_retries,
+            burst: validate_burst(self.burst, self.requests_per_minute, location)?,
             name: self.name,
             kind: self.kind,
             base_url: url,
@@ -849,12 +1025,38 @@ fn validate_concurrency(
     }
 }
 
+fn validate_burst(
+    burst: Option<NonZeroU32>,
+    rate: Option<NonZeroU32>,
+    location: &str,
+) -> Result<Option<NonZeroU32>, String> {
+    if burst > rate {
+        return Err(format!(
+            "{location}.burst requires requests_per_minute and cannot exceed it"
+        ));
+    }
+    Ok(burst.or(rate))
+}
+
 pub fn valid_anthropic_version(value: &[u8]) -> bool {
-    value.len() == 10
-        && value.iter().enumerate().all(|(index, byte)| match index {
+    if value.len() != 10
+        || !value.iter().enumerate().all(|(index, byte)| match index {
             4 | 7 => *byte == b'-',
             _ => byte.is_ascii_digit(),
         })
+    {
+        return false;
+    }
+    let digits = |i: usize| (value[i] - b'0') as u16 * 10 + (value[i + 1] - b'0') as u16;
+    let year = digits(0) * 100 + digits(2);
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = match digits(5) {
+        2 => 28 + u16::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return false,
+    };
+    year != 0 && (1..=days).contains(&digits(8))
 }
 
 fn valid_name(name: &str) -> bool {
@@ -1314,5 +1516,99 @@ routes = ["test:1"]
             )
             .contains(".routes")
         );
+    }
+    #[test]
+    fn validates_real_calendar_dates_without_pinning_api_releases() {
+        for version in ["2000-02-29", "2024-02-29", "2048-01-31", "2026-04-30"] {
+            assert!(valid_anthropic_version(version.as_bytes()));
+        }
+        for version in [
+            "1900-02-29",
+            "2025-02-29",
+            "2026-00-01",
+            "2026-13-01",
+            "2026-04-31",
+            "2026-02-30",
+            "0000-01-01",
+            "2026-03-00",
+        ] {
+            assert!(!valid_anthropic_version(version.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn validated_bursts_media_limits_and_provider_constraints() {
+        let directory = Path::new("");
+        let configure =
+            |settings: &str| ROUTE.replace("[[route]]", &format!("{settings}\n[[route]]"));
+        for settings in [
+            "burst=1",
+            "requests_per_minute=5\nburst=6",
+            "max_concurrent_retries=5001",
+            "background_aging_ms=0",
+            "background_aging_ms=30001",
+            "request_timeout_ms=0",
+            "request_timeout_ms=3600001",
+            "max_token_field='max_tokens'",
+        ] {
+            invalid(&configure(settings), directory);
+        }
+        for settings in [
+            "max_images=1",
+            "max_audio_bytes=10",
+            "image_sizes=['1024x1024']",
+            "embedding={dimensions=1, metric='cosine',space_id='abc'}",
+            "capabilities={messages={vision=true}}",
+            "capabilities={chat={stateful=false}}",
+        ] {
+            invalid(&format!("{ROUTE}{settings}"), directory);
+        }
+        let text=configure("requests_per_minute=60\nburst=3\nrequest_timeout_ms=12000\nmax_concurrent_retries=0\nbackground_aging_ms=750")
+            .replace("chat = \"raw\"","images='raw', transcriptions='raw'");
+        for settings in [
+            "max_images=1001",
+            "max_images=0",
+            "max_audio_bytes=0",
+            "max_audio_bytes=33554432",
+            "image_sizes=['bad size']",
+            "capabilities={images={streaming=true}}",
+        ] {
+            invalid(&format!("{text}{settings}"), directory);
+        }
+        let config = Config::parse(
+            &format!("{text}max_images=2\nimage_sizes=['512x512']\nmax_audio_bytes=1024"),
+            directory,
+        )
+        .unwrap();
+        let route = &config.routes["test:1"];
+        assert_eq!(route.max_images, Some(2));
+        assert_eq!(route.max_audio_bytes, Some(1024));
+        assert_eq!(route.upstream.burst.unwrap().get(), 3);
+        assert_eq!(route.upstream.max_concurrent_retries, Some(0));
+        assert_eq!(route.upstream.request_timeout_ms, 12000);
+        assert_eq!(route.upstream.background_aging_ms, Some(750));
+    }
+
+    #[test]
+    fn embedding_contract_changes_its_fingerprint_only() {
+        let text = ROUTE.replace("chat = \"raw\"", "embeddings='raw'")
+            + "embedding={dimensions=384,metric='cosine',space_id='local-v1'}";
+        let initial = Config::parse(&text, Path::new("")).unwrap();
+        for changed in [
+            text.replace("384", "768"),
+            text.replace("local-v1", "local-v2"),
+            text.replace("cosine", "dot_product"),
+        ] {
+            let updated = Config::parse(&changed, Path::new("")).unwrap();
+            assert_eq!(
+                initial.routes["test:1"].revision,
+                updated.routes["test:1"].revision
+            );
+            assert_ne!(
+                initial.routes["test:1"].capability_revision,
+                updated.routes["test:1"].capability_revision
+            );
+        }
+        invalid(&text.replace("384", "0"), Path::new(""));
     }
 }

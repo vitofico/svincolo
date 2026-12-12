@@ -62,7 +62,9 @@ async fn upstream(State(calls): State<mpsc::UnboundedSender<Call>>, request: Req
     if let Ok(body) = to_bytes(body, 16 * 1024).await {
         let _ = body_tx.send(body);
     }
-    if path.ends_with(RESPONSES) {
+    if path == "/managed/v1/chat/completions" {
+        ([("content-type", "application/json")], r#"{"id":"ok","model":"mock","choices":[{"finish_reason":"stop","message":{"content":"{}"}}],"usage":{"prompt_tokens":12,"completion_tokens":2}}"#).into_response()
+    } else if path.ends_with(RESPONSES) {
         ([("content-type", "text/event-stream")], RESPONSE_EVENTS).into_response()
     } else if path.ends_with(EMBEDDINGS) {
         ([("content-type", "application/json")], EMBEDDING_DATA).into_response()
@@ -886,4 +888,371 @@ async fn denied_routes_and_ambiguous_model_never_reach_upstream() {
     )
     .await;
     fixture.expect_no_calls().await;
+}
+
+#[tokio::test]
+async fn filtered_pages_exact_lookup_and_opaque_errors() {
+    let mut fixture =
+        Fixture::start_configured(false, "discover_by_default = false", |mut text| {
+            use std::fmt::Write;
+            text = text.replace(
+                "routes = [\"restricted\", \"claude-pinned-v3\"]",
+                "routes = [\"*\"]",
+            );
+            for i in (0..130).rev() {
+                writeln!(
+                    text,
+                    r#"
+[[route]]
+name = "m:{i:03}"
+upstream = "claude"
+locality = "cloud"
+surfaces = {{ messages = "raw" }}
+discover = {}
+"#,
+                    i != 0
+                )
+                .unwrap();
+            }
+            text
+        })
+        .await;
+    for limit in [1, 128] {
+        let mut results = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let path = format!("{MESSAGE_MODELS}?limit={limit}{cursor}");
+            let page = catalog(fixture.get(&path).bearer_auth(OTHER_KEY), &fixture).await;
+            let data = page["data"].as_array().unwrap();
+            assert!(data.len() <= limit);
+            assert_eq!(page["first_id"], data.first().unwrap()["id"]);
+            assert_eq!(page["last_id"], data.last().unwrap()["id"]);
+            results.extend(ids(data).into_iter().map(str::to_owned));
+            assert!(results.len() <= 129);
+            assert_eq!(page["has_more"], page["svincolo"]["partial"]);
+            if page["has_more"] == false {
+                assert!(page["svincolo"]["next_after_id"].is_null());
+                break;
+            }
+            assert_eq!(page["last_id"], page["svincolo"]["next_after_id"]);
+            cursor = format!("&after_id={}", page["last_id"].as_str().unwrap());
+        }
+        assert_eq!(
+            results,
+            (1..=129).map(|i| format!("m:{i:03}")).collect::<Vec<_>>()
+        );
+    }
+    let previous = catalog(
+        fixture
+            .get(&format!("{MESSAGE_MODELS}?limit=2&before_id=m%3A004"))
+            .bearer_auth(OTHER_KEY),
+        &fixture,
+    )
+    .await;
+    assert_eq!(
+        ids(previous["data"].as_array().unwrap()),
+        ["m:002", "m:003"]
+    );
+    assert_eq!(previous["svincolo"]["previous_before_id"], "m:002");
+    let single = fixture
+        .get(&format!("{MESSAGE_MODELS}/m%3A129"))
+        .bearer_auth(OTHER_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(single.status(), StatusCode::OK);
+    let single: Value = serde_json::from_slice(&single.bytes().await.unwrap()).unwrap();
+    assert_eq!(single["id"], "m:129");
+    for (name, key) in [("m:000", OTHER_KEY), ("absent", OTHER_KEY), ("m:129", KEY)] {
+        expect_error(
+            fixture
+                .get(&format!("{MESSAGE_MODELS}/{name}"))
+                .bearer_auth(key),
+            StatusCode::NOT_FOUND,
+            "model_not_found",
+        )
+        .await;
+    }
+    for query in [
+        "limit=129",
+        "limit=0",
+        "limit=1&limit=2",
+        "after_id=m:000",
+        "before_id=m:001&after_id=m:001",
+    ] {
+        expect_error(
+            fixture
+                .get(&format!("{MESSAGE_MODELS}?{query}"))
+                .bearer_auth(OTHER_KEY),
+            StatusCode::BAD_REQUEST,
+            "invalid_catalog_page",
+        )
+        .await;
+    }
+    fixture.expect_no_calls().await;
+}
+
+#[tokio::test]
+async fn openai_pages_grants_and_opted_in_responses_constraints() {
+    let mut fixture = Fixture::start_configured(false, "", |text| {
+        text.replace(
+            "upstream_model = \"local/pinned:v1\"",
+            r#"upstream_model = "local/pinned:v1"
+capabilities = { chat = {vision=true}, responses = {stateful=false, hosted_tools=false} }
+embedding = {dimensions=2, metric="cosine", space_id="unit"}"#,
+        )
+        .replace(
+            "key_file = \"caller.key\"",
+            "key_file = \"caller.key\"\nsurface_grants = { low = [\"chat\", \"responses\"] }",
+        )
+        .replace(
+            "routes = [\"restricted\", \"claude-pinned-v3\"]",
+            "routes = [\"low\"]\nsurface_grants = { low = [\"embeddings\"] }",
+        )
+    })
+    .await;
+    let first = catalog(fixture.get("/v1/models?limit=1").bearer_auth(KEY), &fixture).await;
+    assert_eq!(first["svincolo"]["next_after_id"], "low");
+    let next = catalog(
+        fixture.get("/v1/models?after_id=low").bearer_auth(KEY),
+        &fixture,
+    )
+    .await;
+    assert_eq!(
+        ids(next["data"].as_array().unwrap()),
+        ["middle", "selected"]
+    );
+    assert_eq!(next["svincolo"]["revision"], first["svincolo"]["revision"]);
+    let low = &first["data"][0];
+    assert_eq!(low["surfaces"], json!({"chat":"raw","responses":"raw"}));
+    assert!(low.get("embedding").is_none());
+    assert_eq!(low["capabilities"]["chat"]["vision"], true);
+    assert!(low["capabilities"]["chat"]["tools"].is_null());
+    let other = models(fixture.get(CHAT_MODELS).bearer_auth(OTHER_KEY), &fixture).await;
+    assert_eq!(other[0]["surfaces"], json!({"embeddings":"raw"}));
+    assert_eq!(other[0]["embedding"]["space_id"], "unit");
+    assert_eq!(other[0]["capability_revision"].as_str().unwrap().len(), 64);
+    expect_error(
+        fixture.post(EMBEDDINGS, r#"{"model":"low","input":"a"}"#),
+        StatusCode::FORBIDDEN,
+        "route_not_permitted",
+    )
+    .await;
+    expect_error(
+        fixture.post_as(OTHER_KEY, CHAT, r#"{"model":"low"}"#),
+        StatusCode::FORBIDDEN,
+        "route_not_permitted",
+    )
+    .await;
+    for body in [
+        r#"{"model":"low","previous_response_id":"old"}"#,
+        r#"{"model":"low","store":true}"#,
+        r#"{"model":"low","tools":[{"type":"web_search"}]}"#,
+    ] {
+        expect_error(
+            fixture.post(RESPONSES, body),
+            StatusCode::BAD_REQUEST,
+            "unsupported_response_field",
+        )
+        .await;
+    }
+    fixture.expect_no_calls().await;
+    let body = r#"{"model":"low","input":"a","tools":[{"type":"function","name":"pick"}]}"#;
+    let response = fixture.post(RESPONSES, body).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        fixture.take_call().await.body.await.unwrap(),
+        body.replace("\"low\"", "\"local/pinned:v1\"")
+    );
+}
+
+#[tokio::test]
+async fn managed_compatible_profile_is_prompt_only() {
+    let mut fixture = Fixture::start_configured(false, "", |text| {
+        text.replace(
+            "name = \"local-chat\"",
+            "name = \"local-chat\"\nmanaged_profile = \"prompt\"",
+        )
+        .replace("/local/v1", "/managed/v1")
+        .replace("chat = \"raw\", responses", "chat = \"managed\", responses")
+    })
+    .await;
+    let entries = models(fixture.get(CHAT_MODELS).bearer_auth(KEY), &fixture).await;
+    let chat = &entries[0]["capabilities"]["chat"];
+    assert_eq!(chat["structured_output"], true);
+    assert_eq!(chat["tools"], false);
+    assert_eq!(chat["streaming"], false);
+    expect_error(
+        fixture.post(CHAT, r#"{"model":"low","messages":[],"tools":[]}"#),
+        StatusCode::NOT_FOUND,
+        "capability_unavailable",
+    )
+    .await;
+    fixture.expect_no_calls().await;
+    let result=fixture.post(CHAT,r#"{"model":"low","messages":[{"role":"user","content":"test"}],"max_tokens":12,"response_format":{"type":"json_object"}}"#).send().await.unwrap();
+    assert_eq!(result.status(), StatusCode::OK);
+    let response: Value = serde_json::from_slice(&result.bytes().await.unwrap()).unwrap();
+    assert_eq!(response["choices"][0]["message"]["content"], "{}");
+    let called = fixture.take_call().await;
+    let payload: Value = serde_json::from_slice(&called.body.await.unwrap()).unwrap();
+    assert_eq!(payload["max_tokens"], 12);
+    assert!(payload.get("response_format").is_none());
+    assert_eq!(payload["messages"][0]["role"], "system");
+}
+
+#[tokio::test]
+async fn audio_preserves_quoted_utf8_filenames_and_rejects_extended_parameters() {
+    let mut fixture = Fixture::start(false).await;
+    for (disposition, accepted) in [
+        ("filename=\"café.wav\"", true),
+        ("filename=\"cafe\u{301}.wav\"", true),
+        ("filename=\"قائمة 🎤.wav\"", true),
+        ("filename*=UTF-8''caf%C3%A9.wav", false),
+    ] {
+        let mut part=format!("Content-Disposition: form-data; name=\"file\"; {disposition}\r\nContent-Type: audio/wav\r\n\r\n").into_bytes();
+        part.extend_from_slice(b"RIFF\xff\0");
+        let response = fixture
+            .client
+            .post(format!("{}{TRANSCRIPTIONS}", fixture.base))
+            .bearer_auth(KEY)
+            .header("content-type", AUDIO_TYPE)
+            .body(audio_upload(&[&part, AUDIO_MODEL]))
+            .send()
+            .await
+            .unwrap();
+        if accepted {
+            assert_eq!(response.status(), StatusCode::OK, "{disposition}");
+            let call = fixture.take_call().await;
+            assert_eq!(
+                call.body.await.unwrap(),
+                audio_upload(&[&part, PINNED_AUDIO_MODEL])
+            );
+        } else {
+            assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+            let error: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+            assert_eq!(error["error"]["code"], "body_not_multipart");
+        }
+    }
+    fixture.expect_no_calls().await;
+}
+
+#[tokio::test]
+async fn surface_grants_change_catalog_revision_even_when_route_ids_match() {
+    let mut fixture = Fixture::start_configured(false, "", |text| {
+        text.replace(
+            "routes = [\"low\", \"middle\", \"high\", \"legacy\", \"selected\"]",
+            "routes = [\"low\"]\nsurface_grants={ low=[\"chat\"] }",
+        )
+        .replace(
+            "routes = [\"restricted\", \"claude-pinned-v3\"]",
+            "routes = [\"low\"]\nsurface_grants={ low=[\"embeddings\"] }",
+        )
+    })
+    .await;
+    let chat = catalog(fixture.get(CHAT_MODELS).bearer_auth(KEY), &fixture).await;
+    let embeddings = catalog(fixture.get(CHAT_MODELS).bearer_auth(OTHER_KEY), &fixture).await;
+    assert_eq!(ids(chat["data"].as_array().unwrap()), ["low"]);
+    assert_eq!(ids(embeddings["data"].as_array().unwrap()), ["low"]);
+    assert_eq!(
+        chat["data"][0]["route_revision"],
+        embeddings["data"][0]["route_revision"]
+    );
+    assert_ne!(
+        chat["svincolo"]["revision"],
+        embeddings["svincolo"]["revision"]
+    );
+    fixture.expect_no_calls().await;
+}
+
+#[tokio::test]
+async fn offline_matrix_matches_live_catalog_and_post_for_each_caller_and_route() {
+    for local_only in [true, false] {
+        let mut fixture = Fixture::start_configured(local_only, "", |text| {
+            let mut cfg = text.split("[[route]]").next().unwrap().to_string();
+            for name in ["shared", "hidden", "cloud", "restricted"] {
+                let locality = if name == "cloud" { "cloud" } else { "local" };
+                cfg += &format!(
+                    r#"
+[[route]]
+name="{name}"
+upstream="{locality}-chat"
+locality="{locality}"
+surfaces={{chat="raw"}}
+discover={}
+"#,
+                    name != "hidden"
+                );
+            }
+            cfg += r#"
+[[caller]]
+name="reader"
+key_file="caller.key"
+routes=["shared","hidden","cloud"]
+
+[[caller]]
+name="editor"
+key_file="other.key"
+routes=["shared","restricted","cloud"]
+"#;
+            cfg
+        })
+        .await;
+        let output = Command::new(env!("CARGO_BIN_EXE_svincolo"))
+            .args(["matrix", "--json", "--config"])
+            .arg(fixture._dir.path().join("svincolo.toml"))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let matrix: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let rows = matrix["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 8);
+        for (caller, key) in [("reader", KEY), ("editor", OTHER_KEY)] {
+            let catalog = models(fixture.get(CHAT_MODELS).bearer_auth(key), &fixture).await;
+            let ids = ids(&catalog);
+            for row in rows.iter().filter(|row| row["caller"] == caller) {
+                let name = row["route"].as_str().unwrap();
+                assert_eq!(row["visible"], ids.contains(&name));
+                let response = fixture
+                    .post_as(key, CHAT, json!({"model":name}).to_string())
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(row["callable"], response.status().is_success(), "{row}");
+                if response.status().is_success() {
+                    fixture.take_call().await;
+                }
+            }
+        }
+        fixture.expect_no_calls().await;
+    }
+}
+
+#[tokio::test]
+async fn messages_rejects_impossible_or_duplicate_versions_before_dispatch() {
+    let mut fixture = Fixture::start(false).await;
+    let request = |date: &str| {
+        fixture
+            .post(MESSAGES, r#"{"model":"high"}"#)
+            .header("anthropic-version", date)
+    };
+    for req in [
+        request("2026-13-01"),
+        request("2026-02-30"),
+        request("2026-01-01").header("anthropic-version", "2026-01-02"),
+    ] {
+        let response = req.send().await.unwrap();
+        assert!(response.status().is_client_error());
+        assert_eq!(response.headers()["x-svincolo-provider-reached"], "false");
+    }
+    fixture.expect_no_calls().await;
+    for date in ["2024-02-29", "2048-01-31"] {
+        let response = fixture
+            .post(MESSAGES, r#"{"model":"high"}"#)
+            .header("anthropic-version", date)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(fixture.take_call().await.headers["anthropic-version"], date);
+    }
 }

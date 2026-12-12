@@ -201,3 +201,17 @@ footer span { font-weight:600; color:var(--ink); }
 main > aside { margin: .7rem 0; padding: .6rem .8rem; border-left: 3px solid var(--warning); background: var(--warning-bg); color: var(--warning-ink); }
 @media(max-width:940px){.nav-inner{flex-wrap:wrap;align-items:center;gap:.5rem}.nav-inner nav{order:3;width:100%;padding-bottom:.4rem}}
 @media(max-width:540px){.nav-inner{padding-top:.6rem}.nav-actions{width:100%;align-items:end;justify-content:space-between;margin:0}.appearance label{display:grid;gap:2px}}
+[hidden] {display:none!important;}
+#app-filters {display:flex;flex-wrap:wrap;gap:.55rem;align-items:end;padding:0 1rem 1rem;color:var(--muted);font-size:.82rem;}
+#app-filters label {display:grid;min-width:0;gap:.2rem;flex:1 1 8rem;}
+#app-filters :is(input,select,button), #price-repairs textarea {font:inherit;min-width:0;max-width:100%;padding:.4rem;border:1px solid var(--control);border-radius:.4rem;background:var(--surface);color:var(--ink);}
+#app-filters button {cursor:pointer;}
+#app-filters output {width:100%;font-weight:620;color:var(--ink);}
+#app-filters small {font-size:.8rem;}
+#price-repairs {padding:1rem;margin-top:1rem;overflow-wrap:anywhere;}
+#price-repairs section {border-top:1px solid var(--line);margin-top:.7rem;padding-top:.7rem;}
+#price-repairs p, #price-repairs label {font-size:.84rem;color:var(--muted);}
+#price-repairs textarea {display:block;width:100%;font:13px/1.5 ui-monospace,monospace;}
+#price-repairs textarea:focus-visible {outline:2px solid var(--accent);}
+main>.period {overflow-wrap:anywhere;}
+@media(max-width:700px){main>.period {grid-row:3;grid-column:1/-1;font-size:.8rem;}}

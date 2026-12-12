@@ -75,11 +75,15 @@ async fn provider(State(calls): State<mpsc::UnboundedSender<Call>>, req: Request
             let _ = wait.await;
             Response::new(Body::from("{}"))
         }
-        Some("hold=stream") => {
+        Some(query @ ("hold=stream" | "hold=broken")) => {
+            let broken = query == "hold=broken";
             let first = stream::once(async { Ok::<_, io::Error>(Bytes::from_static(FIRST)) });
             let last = stream::once(async move {
                 let _guard = guard;
                 let _ = wait.await;
+                if broken {
+                    return Err(io::Error::other("synthetic disconnect"));
+                }
                 Ok(Bytes::from_static(LAST))
             });
             Response::builder()
@@ -225,7 +229,7 @@ surfaces = {{ chat = "raw" }}
             Command::new(env!("CARGO_BIN_EXE_svincolo"))
                 .args(["serve", "--config"])
                 .arg(config)
-                .stdout(Stdio::null())
+                .stdout(fs::File::create(directory.path().join("events.jsonl")).unwrap())
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap(),
@@ -267,6 +271,27 @@ surfaces = {{ chat = "raw" }}
             stderr: Some(stderr),
             directory,
         }
+    }
+
+    async fn assert_terminal(&self, id: &str, expected: &str) {
+        timeout(WAIT, async {
+            loop {
+                let text = fs::read_to_string(self.directory.path().join("events.jsonl")).unwrap();
+                let rows: Vec<_> = text
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .filter(|row| row["event"] == "response_end" && row["request_id"] == id)
+                    .collect();
+                if !rows.is_empty() {
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0]["outcome"], expected);
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("terminal event missing");
     }
 
     fn chat(&self, query: &str) -> reqwest::RequestBuilder {
@@ -535,8 +560,13 @@ async fn client_disconnect_cancels_upstream_before_headers_and_mid_stream() {
     let mut response = fixture.chat("?hold=stream").send().await.unwrap();
     first_chunk(&mut response).await;
     let call = fixture.call().await;
+    let id = response.headers()["x-svincolo-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
     drop(response);
     upstream_dropped(call).await;
+    fixture.assert_terminal(&id, "incomplete_drop").await;
     fixture.no_extra_calls();
 }
 
@@ -1439,6 +1469,12 @@ async fn local_only_reload_cancels_cloud_work_and_keeps_local_stream() {
     assert!(error.contains("\"code\":\"local_only\""), "{error}");
     assert!(timeout(WAIT, cloud.chunk()).await.unwrap().is_err());
     upstream_dropped(cloud_call).await;
+    fixture
+        .assert_terminal(
+            cloud.headers()["x-svincolo-request-id"].to_str().unwrap(),
+            "locality_cut",
+        )
+        .await;
     let response = fixture
         .chat("")
         .bearer_auth(CALLER_A)
@@ -1547,4 +1583,22 @@ async fn second_signal_cuts_the_stream_before_the_grace_period() {
     assert!(error.is_body() || error.is_decode(), "{error:?}");
     upstream_dropped(call).await;
     assert!(fixture.wait_for_exit().await.success());
+}
+
+#[tokio::test]
+async fn broken_stream_reports_one_read_error_after_the_head() {
+    let mut fixture = Fixture::start("").await;
+    let mut response = fixture.chat("?hold=broken").send().await.unwrap();
+    first_chunk(&mut response).await;
+    fixture.call().await.finish.send(()).unwrap();
+    assert!(response.chunk().await.is_err());
+    fixture
+        .assert_terminal(
+            response.headers()["x-svincolo-request-id"]
+                .to_str()
+                .unwrap(),
+            "read_error",
+        )
+        .await;
+    fixture.no_extra_calls();
 }

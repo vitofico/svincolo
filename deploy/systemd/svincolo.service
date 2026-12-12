@@ -1,0 +1,16 @@
+[Unit]
+Description=Svincolo model gateway
+
+[Service]
+Type=exec
+ExecStartPre=%h/.local/bin/svincolo check --config %h/.config/svincolo/svincolo.toml
+ExecStart=%h/.local/bin/svincolo serve --config %h/.config/svincolo/svincolo.toml
+ExecReload=/bin/kill -HUP $MAINPID
+TimeoutStopSec=315s
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

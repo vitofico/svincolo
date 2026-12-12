@@ -19,11 +19,15 @@ struct Scopes<T> {
 struct Cap {
     period: String,
     hard: Option<u64>,
+    token_hard: Option<u64>,
+    reserve_micro_usd: Option<u64>,
 }
 
 #[derive(Deserialize)]
 struct Snapshot {
     recorded_at: u64,
+    #[serde(default)]
+    priced_request_ids: std::collections::HashSet<String>,
     periods: HashMap<String, Period>,
 }
 
@@ -31,6 +35,7 @@ struct Snapshot {
 struct Period {
     start: u64,
     end: u64,
+    app_tokens: Option<HashMap<String, u64>>,
     #[serde(flatten)]
     totals: Scopes<u64>,
 }
@@ -52,60 +57,244 @@ async fn read<T: DeserializeOwned>(dir: &Path, name: &str) -> Result<T, Failure>
     serde_json::from_slice(&bytes).map_err(|_| unavailable())
 }
 
-pub(crate) async fn check(dir: &Path, app: &str, provider: &str) -> Result<(), Failure> {
-    let limits: Scopes<Cap> = read(dir, "limits.json").await?;
-    let app_cap = limits.app.get(app).filter(|cap| cap.hard.is_some());
-    let provider_cap = limits
-        .provider
-        .get(provider)
-        .filter(|cap| cap.hard.is_some());
-    if app_cap.is_none() && provider_cap.is_none() {
-        return Ok(());
+// A reservation is an optional operator-supplied upper bound per attempt.
+// The live request stamps the marker at response completion. Hold a
+// conservative tail for delayed/unknown usage, or retire on explicit pricing.
+#[derive(Default)]
+pub struct Ledger(tokio::sync::Mutex<HashMap<String, Liability>>);
+#[derive(Default)]
+pub struct Completion(std::sync::Arc<std::sync::OnceLock<std::time::Instant>>);
+impl Drop for Completion {
+    fn drop(&mut self) {
+        let _ = self.0.set(std::time::Instant::now());
     }
-    let state: Snapshot = read(dir, "usage.json").await?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| unavailable())?
-        .as_secs();
-    if state.recorded_at > now || now - state.recorded_at > 120 {
-        return Err(unavailable());
+}
+struct Liability {
+    app: String,
+    provider: String,
+    amounts: [u64; 2],
+    finished: std::sync::Arc<std::sync::OnceLock<std::time::Instant>>,
+}
+impl Cap {
+    fn bound(&self) -> u64 {
+        if self.hard.is_some() {
+            self.reserve_micro_usd.unwrap_or(0)
+        } else {
+            0
+        }
     }
-    let mut wait = 0;
-    for (cap, is_app) in [(app_cap, true), (provider_cap, false)] {
-        if let Some(cap) = cap {
+}
+impl Ledger {
+    pub async fn check(
+        &self,
+        dir: &Path,
+        app: &str,
+        provider: &str,
+        request_id: &str,
+        marker: &Completion,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), Failure> {
+        let limits: Scopes<Cap> = read(dir, "limits.json").await?;
+        let caps = [
+            limits
+                .app
+                .get(app)
+                .filter(|cap| cap.hard.is_some() || cap.token_hard.is_some()),
+            limits
+                .provider
+                .get(provider)
+                .filter(|cap| cap.hard.is_some()),
+        ];
+        if caps.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        let bounds = caps.map(|c| c.map_or(0, Cap::bound));
+        // Serialize only installations that explicitly use reservations. Read
+        // after locking so a competing task cannot reconcile against newer totals
+        // while this task is making its decision from an older snapshot.
+        let mut liabilities = if bounds != [0, 0] {
+            Some(self.0.lock().await)
+        } else {
+            None
+        };
+        let state: Snapshot = read(dir, "usage.json").await?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| unavailable())?
+            .as_secs();
+        if state.recorded_at > now || now - state.recorded_at > 120 {
+            return Err(unavailable());
+        }
+        let mut pending = [0u64; 2];
+        if let Some(rows) = liabilities.as_mut() {
+            rows.retain(|id, row| {
+                if state.priced_request_ids.contains(id) {
+                    return false;
+                }
+                if row
+                    .finished
+                    .get()
+                    .is_some_and(|at| at.elapsed().as_secs() >= 600)
+                {
+                    return false;
+                }
+                if row.app == app {
+                    pending[0] = pending[0].saturating_add(row.amounts[0]);
+                }
+                if row.provider == provider {
+                    pending[1] = pending[1].saturating_add(row.amounts[1]);
+                }
+                true
+            });
+        }
+        let mut wait = 0;
+        let mut token_stop = false;
+        for (i, cap) in caps.into_iter().enumerate() {
+            let Some(cap) = cap else { continue };
             let period = state.periods.get(&cap.period).ok_or_else(unavailable)?;
             if !(period.start..period.end).contains(&now) {
                 return Err(unavailable());
             }
-            let used = if is_app {
+            let used = if i == 0 {
                 period.totals.app.get(app)
             } else {
                 period.totals.provider.get(provider)
-            };
-            if cap
-                .hard
-                .is_some_and(|hard| used.copied().unwrap_or(0) >= hard)
+            }
+            .copied()
+            .unwrap_or(0);
+            if i == 0
+                && let Some(max) = cap.token_hard
             {
-                wait = wait.max(period.end - now);
+                let tokens = period
+                    .app_tokens
+                    .as_ref()
+                    .ok_or_else(unavailable)?
+                    .get(app)
+                    .copied()
+                    .unwrap_or(0);
+                if tokens >= max {
+                    token_stop = true;
+                    wait = wait.max(period.end - now);
+                }
+            }
+            if let Some(max) = cap.hard {
+                if used >= max {
+                    wait = wait.max(period.end - now);
+                } else if bounds[i] > 0
+                    && u128::from(used) + u128::from(pending[i]) + u128::from(bounds[i])
+                        > u128::from(max)
+                {
+                    wait = wait.max(30.min(period.end - now));
+                }
             }
         }
+        if wait > 0 {
+            return Err(Failure {
+                status: StatusCode::PAYMENT_REQUIRED,
+                code: if token_stop {
+                    "token_cap_reached"
+                } else {
+                    "spend_cap_reached"
+                },
+                message: if token_stop {
+                    "The application token quota was reached."
+                } else {
+                    "An application or provider spending cap was reached."
+                },
+                reached: "false",
+                retry_after: Some(wait),
+            });
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Failure::timeout("false"));
+        }
+        if let Some(mut rows) = liabilities {
+            if rows.len() >= 32768 && !rows.contains_key(request_id) {
+                return Err(unavailable());
+            }
+            let row = rows
+                .entry(request_id.to_owned())
+                .or_insert_with(|| Liability {
+                    app: app.into(),
+                    provider: provider.into(),
+                    amounts: [0, 0],
+                    finished: marker.0.clone(),
+                });
+            for (sum, bound) in row.amounts.iter_mut().zip(bounds) {
+                *sum = sum.saturating_add(bound);
+            }
+        }
+        Ok(())
     }
-    if wait > 0 {
-        return Err(Failure {
-            status: StatusCode::PAYMENT_REQUIRED,
-            code: "spend_cap_reached",
-            message: "An application or provider spending cap was reached.",
-            reached: "false",
-            retry_after: Some(wait),
-        });
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    async fn check(dir: &Path, app: &str, provider: &str) -> Result<(), Failure> {
+        Ledger::default()
+            .check(
+                dir,
+                app,
+                provider,
+                "test",
+                &Completion::default(),
+                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            )
+            .await
+    }
+    #[tokio::test]
+    async fn reservations_are_atomic_and_retired_by_priced_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let policy = json!({"app":{"a":{"period":"day","hard":10,"reserve_micro_usd":6,"token_hard":10}},"provider":{}});
+        std::fs::write(dir.path().join("limits.json"), policy.to_string()).unwrap();
+        let publish = |tokens, ids: Vec<&str>| {
+            let snapshot = json!({"recorded_at":now,"priced_request_ids":ids,"periods":{"day":{"start":now-1,"end":now+300,"app":{"a":1},"provider":{},"app_tokens":{"a":tokens}}}});
+            std::fs::write(dir.path().join("usage.json"), snapshot.to_string()).unwrap();
+        };
+        let ledger = Ledger::default();
+        let marker = Completion::default();
+        publish(0, vec![]);
+        let call = |id| {
+            ledger.check(
+                dir.path(),
+                "a",
+                "p",
+                id,
+                &marker,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            )
+        };
+        assert!(
+            ledger
+                .check(
+                    dir.path(),
+                    "a",
+                    "p",
+                    "late",
+                    &marker,
+                    tokio::time::Instant::now()
+                )
+                .await
+                .is_err()
+        );
+        assert!(ledger.0.lock().await.is_empty());
+        let (a, b) = tokio::join!(call("first"), call("next"));
+        assert_ne!(a.is_ok(), b.is_ok());
+        publish(0, vec!["first", "next"]);
+        assert!(call("third").await.is_ok());
+        publish(10, vec!["third"]);
+        assert_eq!(
+            call("fourth").await.err().unwrap().code,
+            "token_cap_reached"
+        );
+    }
 
     #[tokio::test]
     async fn checks_both_scopes_at_equality_and_ignores_soft_only_rules() {
