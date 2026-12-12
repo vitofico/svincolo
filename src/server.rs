@@ -1,7 +1,7 @@
 use std::{
     convert::Infallible,
     future::Future,
-    io::{self, Write},
+    io,
     path::PathBuf,
     pin::Pin,
     sync::Arc,
@@ -19,7 +19,9 @@ use axum::{
 use futures_util::StreamExt;
 use hyper::{server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use sha2::{Digest, Sha256};
+#[path = "catalog.rs"]
+mod catalog;
+use catalog::catalog;
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{oneshot, watch},
@@ -30,9 +32,7 @@ use uuid::Uuid;
 
 use crate::{
     client_socket::ClientSocket,
-    config::{
-        Caller, Config, FileInputs, Locality, OverLimit, Priority, Route, Surface, format_revision,
-    },
+    config::{Caller, Config, FileInputs, Locality, OverLimit, Priority, Route, Surface},
     managed,
     model::{Model, ModelError, read_model, read_model_prefix},
     multipart::Boundary,
@@ -45,6 +45,7 @@ use crate::{
 
 struct App {
     spend_dir: Option<PathBuf>,
+    ledger: crate::spend::Ledger,
     current: watch::Sender<Arc<Snapshot>>,
     client: reqwest::Client,
     budget: Arc<Capacity>,
@@ -54,7 +55,22 @@ struct App {
     draining: watch::Sender<bool>,
 }
 
+impl App {
+    fn queued(&self) -> usize {
+        self.current
+            .borrow()
+            .upstreams
+            .values()
+            .map(|u| u.queue.depth())
+            .sum()
+    }
+    fn shutdown(&self, trigger: &str, start: Instant) {
+        let summary = serde_json::json!({"event":"shutdown","trigger":trigger,"active":self.active.used(),"queued":self.queued(),"elapsed_ms":start.elapsed().as_millis()});
+        eprintln!("{summary}");
+    }
+}
 pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<(), String> {
+    crate::output::start()?;
     let ca = std::env::var_os("SVINCOLO_EXTRA_CA");
     let client = upstream::client(ca.as_deref().map(std::path::Path::new))?;
     let mut signals =
@@ -74,6 +90,7 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
         cloud.cancel();
     }
     let app = Arc::new(App {
+        ledger: Default::default(),
         spend_dir: std::env::var_os("SVINCOLO_SPEND_DIR").map(PathBuf::from),
         client,
         budget: Arc::new(Capacity::default()),
@@ -83,6 +100,23 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
         current: watch::Sender::new(admission.snapshot(config, cloud)),
         draining: watch::Sender::new(false),
     });
+    if let Some(path) = std::env::var_os("SVINCOLO_METRICS_FILE") {
+        let handle = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let path = PathBuf::from(path);
+            while let Some(app) = handle.upgrade() {
+                crate::telemetry::metrics(
+                    &path,
+                    app.active.used(),
+                    app.queued(),
+                    app.budget.used(),
+                    app.observation_budget.used(),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+    }
     let (stop_accepting, stop) = oneshot::channel();
     let mut server = std::pin::pin!(serve_connections(listener, Arc::clone(&app), stop));
 
@@ -91,6 +125,7 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
         () = signals.recv() => {},
         () = state::reload(path, Arc::new(inputs), admission, &app.current, reload_signal) => unreachable!(),
     }
+    let drain_started = Instant::now();
     app.draining.send_replace(true);
     let (drain_delay, grace) = {
         let snapshot = app.current.borrow();
@@ -98,18 +133,30 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
     };
     tokio::select! {
         () = &mut server => return Ok(()),
-        () = signals.recv() => return Ok(()),
+        () = signals.recv() => {app.shutdown("second_signal",drain_started);return Ok(())},
         () = tokio::time::sleep(Duration::from_secs(drain_delay)) => {},
     }
     let _ = stop_accepting.send(());
 
     let result = tokio::select! {
-        () = signals.recv() => return Ok(()),
+        () = signals.recv() => {app.shutdown("second_signal",drain_started);return Ok(())},
         result = tokio::time::timeout(Duration::from_secs(grace), server) => result,
     };
     match result {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            crate::output::flush(
+                Duration::from_secs(grace).saturating_sub(
+                    drain_started
+                        .elapsed()
+                        .saturating_sub(Duration::from_secs(drain_delay)),
+                ),
+            )
+            .await;
+            app.shutdown("drained", drain_started);
+            Ok(())
+        }
         Err(_) => {
+            app.shutdown("grace_expired", drain_started);
             eprintln!("svincolo: shutdown grace period expired");
             Ok(())
         }
@@ -208,6 +255,7 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
     if request.method() == Method::GET && path == "/readyz" && !draining {
         return StatusCode::OK.into_response();
     }
+    let started = Instant::now();
     let mut meta = Metadata::new();
     let (surface, discover) = match (request.method(), path) {
         (&Method::POST, "/v1/chat/completions") => (Surface::Chat, false),
@@ -216,10 +264,40 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
         (&Method::POST, "/v1/audio/transcriptions") => (Surface::Transcriptions, false),
         (&Method::POST, "/v1/images/generations") => (Surface::Images, false),
         (&Method::POST, "/v1/messages" | "/anthropic/v1/messages") => (Surface::Messages, false),
-        (&Method::GET, "/v1/models") => (Surface::Chat, true),
-        (&Method::GET, "/anthropic/v1/models") => (Surface::Messages, true),
+        (&Method::GET, p) if p == "/v1/models" || p.starts_with("/v1/models/") => {
+            (Surface::Chat, true)
+        }
+        (&Method::GET, p)
+            if p == "/anthropic/v1/models" || p.starts_with("/anthropic/v1/models/") =>
+        {
+            (Surface::Messages, true)
+        }
         (&Method::GET, "/readyz") => return meta.error(DRAINING),
-        _ => return meta.error(Fault::local(404, "unknown_path", "Endpoint unavailable.")),
+        _ => {
+            let method = match path {
+                "/v1/chat/completions"
+                | "/v1/responses"
+                | "/v1/embeddings"
+                | "/v1/audio/transcriptions"
+                | "/v1/images/generations"
+                | "/v1/messages"
+                | "/anthropic/v1/messages" => "POST",
+                "/healthz" | "/readyz" | "/v1/models" | "/anthropic/v1/models" => "GET",
+                p if p.starts_with("/v1/models/") || p.starts_with("/anthropic/v1/models/") => {
+                    "GET"
+                }
+                _ => return meta.error(Fault::local(404, "unknown_path", "Endpoint unavailable.")),
+            };
+            let mut response = meta.error(Fault::local(
+                405,
+                "method_not_allowed",
+                "Use the method in the Allow header.",
+            ));
+            response
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static(method));
+            return response;
+        }
     };
 
     let (parts, body) = request.into_parts();
@@ -261,8 +339,33 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
         }
     };
     if discover {
-        return catalog(&snapshot, caller, surface, require_local, &meta);
+        return catalog(&snapshot, caller, surface, require_local, &meta, &parts.uri);
     }
+    let client_timeout = match single_header(headers, "x-svincolo-timeout-ms") {
+        Ok(None) => None,
+        Ok(Some(v)) if v.iter().all(u8::is_ascii_digit) => std::str::from_utf8(v)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|ms| (1..=3_600_000).contains(ms)),
+        _ => None,
+    };
+    if client_timeout.is_none() && headers.contains_key("x-svincolo-timeout-ms") {
+        return meta.error(Fault::local(
+            400,
+            "invalid_timeout",
+            "Use one integer timeout in milliseconds from 1 through 3600000.",
+        ));
+    }
+    let request_start = tokio::time::Instant::from_std(started);
+    let deadline_for = |route: &Route| {
+        request_start
+            + Duration::from_millis(
+                route
+                    .upstream
+                    .request_timeout_ms
+                    .min(client_timeout.unwrap_or(u64::MAX)),
+            )
+    };
     let content_type = single_header(headers, "content-type")
         .ok()
         .flatten()
@@ -332,10 +435,16 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
         Ok(upload) => upload,
         Err(fault) => return meta.error(fault),
     };
+    if let Some(ms) = client_timeout {
+        upload.deadline = upload
+            .deadline
+            .min(request_start + Duration::from_millis(ms));
+    }
     let admission_drain = drain.clone();
     let admission_for = |route: &Route, slots, priority, wait_ms| {
         let upstream = &snapshot.upstreams[&route.upstream.name];
-        let rate = |per_minute| Rate {
+        let rate = |per_minute, burst| Rate {
+            burst,
             per_minute,
             generation: snapshot.generation,
             effective_at: snapshot.published_at,
@@ -359,6 +468,10 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
             },
             wait: Wait {
                 limit: route.upstream.queue_limit,
+                aging: route
+                    .upstream
+                    .background_aging_ms
+                    .map(Duration::from_millis),
                 duration: Duration::from_millis(wait_ms),
                 priority,
                 budget: &app.queue_bytes,
@@ -372,10 +485,13 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
                 caller.map(|caller| {
                     (
                         &snapshot.callers[&caller.name].rate,
-                        rate(caller.requests_per_minute),
+                        rate(caller.requests_per_minute, caller.burst),
                     )
                 }),
-                (&upstream.rate, rate(route.upstream.requests_per_minute)),
+                (
+                    &upstream.rate,
+                    rate(route.upstream.requests_per_minute, route.upstream.burst),
+                ),
             ),
             drain: admission_drain.clone(),
             peer,
@@ -384,6 +500,28 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
     let mut slots = Slots::upload(active, caller_slot);
     let mut provisional = None;
     let mut upload_cloud = None;
+    // Both prefix admission and full parsing apply identical routing rules.
+    // Keep an authorized route for error metadata even on policy rejection.
+    let resolve = |name: &str| {
+        let route = config.routes.get(name).ok_or(NO_ROUTE)?;
+        if caller.is_some_and(|caller| !caller.permits_surface(name, surface)) {
+            return Err(Fault::local(
+                403,
+                "route_not_permitted",
+                "This caller cannot use the route.",
+            ));
+        }
+        Ok((
+            route,
+            route_policy(
+                route,
+                surface,
+                headers,
+                snapshot.cloud.is_cancelled(),
+                require_local,
+            ),
+        ))
+    };
     if snapshot.upload_queue {
         let prefix = tokio::select! {
             biased;
@@ -395,17 +533,8 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
             Err(fault) => return meta.error(fault),
         };
         if let Some(name) = name
-            && let Some(route) = config.routes.get(&name)
+            && let Ok((route, Ok(()))) = resolve(&name)
             && route.upstream.queue_limit > 0
-            && caller.is_none_or(|caller| caller.permits(&name))
-            && route_policy(
-                route,
-                surface,
-                headers,
-                snapshot.cloud.is_cancelled(),
-                require_local,
-            )
-            .is_ok()
             && let Ok((priority, wait_ms)) =
                 queue_preferences(headers, caller, route.upstream.max_wait_ms)
             && wait_ms > 0
@@ -417,13 +546,14 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
             let admitted = tokio::select! {
                 biased;
                 () = cloud_cancelled(upload_cloud) => Err(LOCAL_ONLY),
+                () = tokio::time::sleep_until(deadline_for(route)) => Err(UPLOAD_TIMED_OUT),
                 result = admission.resume_upload(|| upload.release_unused()) => result.map_err(Into::into),
             };
             if let Err(fault) = admitted {
                 meta.route = Some((&name, route));
                 return meta.error(fault);
             }
-            upload.deadline += wait_started.elapsed();
+            upload.deadline = (upload.deadline + wait_started.elapsed()).min(deadline_for(route));
             provisional = Some((name, admission));
         }
     }
@@ -453,28 +583,30 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
             ));
         }
     };
-    let Some(route) = config.routes.get(&model.name) else {
-        return meta.error(NO_ROUTE);
+    let (route, decision) = match resolve(&model.name) {
+        Ok(selected) => selected,
+        Err(fault) => return meta.error(fault),
     };
-    if caller.is_some_and(|caller| !caller.permits(&model.name)) {
-        return meta.error(Fault::local(
-            403,
-            "route_not_permitted",
-            "This caller cannot use the route.",
-        ));
-    }
     meta.route = Some((&model.name, route));
-    if let Err(fault) = route_policy(
-        route,
-        surface,
-        headers,
-        snapshot.cloud.is_cancelled(),
-        require_local,
-    ) {
+    if let Err(fault) = decision {
         return meta.error(fault);
     }
+    if surface == Surface::Responses
+        && let Err(message) = route.validate_responses(&body)
+    {
+        return meta.error(Fault::local(400, "unsupported_response_field", message));
+    }
+    if let (Some(bytes), Some(limit)) = (audio, route.max_audio_bytes)
+        && bytes.len() > limit
+    {
+        return meta.error(Fault::local(
+            413,
+            "audio_too_large",
+            "The file exceeds this route's audio byte limit.",
+        ));
+    }
     if surface == Surface::Images
-        && let Err(fault) = refuse_image_streaming(&body)
+        && let Err(fault) = validate_image(&body, route)
     {
         return meta.error(fault);
     }
@@ -498,22 +630,34 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
     let settings = route.managed.as_ref().filter(|_| surface == Surface::Chat);
     admission.wait.bytes =
         retained_bytes + settings.map_or(0, |_| managed::WORK_RESERVATION as usize);
-    let started = Instant::now();
     let mut working = None;
+    let request_id = meta.id.clone();
     let target = upstream::Target {
         spend_dir: app.spend_dir.as_deref(),
+        ledger: &app.ledger,
+        request_id: &request_id,
+        deadline: deadline_for(route),
+        stream_deadline: client_timeout.map(|_| deadline_for(route)),
         caller: caller.map_or("anonymous", |c| c.name.as_str()),
         client: &app.client,
         upstream: &route.upstream,
         headers,
         query: parts.uri.query(),
     };
-    let mut native = (surface != Surface::Chat).then(|| {
+    let Ok(mut ticket) = crate::output::reserve() else {
+        return meta.error(Fault::local(
+            503,
+            "accounting_backpressure",
+            "The accounting output is unavailable.",
+        ));
+    };
+    let mut native = settings.is_none().then(|| {
         NativeUsageEvent::new(
-            UsageIdentity::new(&meta.id, caller, route),
+            UsageIdentity::new(&meta.id, caller, route, &model.name, ticket.take()),
             surface,
             audio.and_then(crate::audio_duration::milliseconds),
         )
+        .with_request(&body)
     });
     let dispatch = async {
         if let Some(settings) = settings {
@@ -532,17 +676,23 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
                 managed::WORK_RESERVATION as usize,
                 config.max_buffered_bytes,
             ) else {
-                return meta.error(BODY_BUDGET);
+                return meta.error(Fault {
+                    message: "Managed work exceeds the buffer budget.",
+                    ..BODY_BUDGET
+                });
             };
             working = Some(permit);
             let prepared = match managed::prepare(&body, &route.upstream_model, settings) {
                 Ok(prepared) => prepared,
-                Err(error) => return meta.error(error.into()),
+                Err(error) => {
+                    let details = managed::error_details(&error);
+                    return meta.error_with_details(error.into(), details);
+                }
             };
             drop(body);
             meta.dropped_params = prepared.dropped_params.join(",");
             let mut usage = ManagedUsageEvent {
-                identity: UsageIdentity::new(&meta.id, caller, route),
+                identity: UsageIdentity::new(&meta.id, caller, route, &model.name, ticket.take()),
                 report: managed::Report::default(),
             };
             let result = prepared
@@ -630,9 +780,14 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
             "provider_reached": headers["x-svincolo-provider-reached"].to_str().expect("reach metadata"),
             "duration_ms": started.elapsed().as_millis(),
         });
-        let _ = writeln!(io::stdout().lock(), "{event}");
+        crate::output::diagnostic(event);
     }
     let (parts, body) = response.into_parts();
+    let expected = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|h| h.to_str().ok()?.parse().ok())
+        .or_else(|| http_body::Body::size_hint(&body).exact());
     Response::from_parts(
         parts,
         Body::new(ActiveResponse {
@@ -641,7 +796,12 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
             _working: working,
             native,
             cloud_cancel: cloud.map(|token| Box::pin(token.clone().cancelled_owned())),
-            request_id: meta.id,
+            completion: crate::telemetry::Completion::new(
+                meta.id,
+                expected,
+                started,
+                meta.attempts > 0,
+            ),
         }),
     )
 }
@@ -687,14 +847,41 @@ fn outbound_body(
 
 /// Streamed image answers carry usage in events the router does not read, so
 /// they would escape cost records and spending caps.
-fn refuse_image_streaming(body: &[u8]) -> Result<(), Fault> {
+fn validate_image(body: &[u8], route: &Route) -> Result<(), Fault> {
     #[derive(serde::Deserialize)]
     struct Options {
         stream: Option<serde_json::Value>,
         partial_images: Option<serde_json::Value>,
+        n: Option<serde_json::Value>,
+        size: Option<serde_json::Value>,
     }
     // A repeated field fails here, so the provider cannot read a different value.
     let options: Options = serde_json::from_slice(body).map_err(|_| BAD_BODY)?;
+    if let Some(limit) = route.max_images
+        && let Some(n) = &options.n
+        && !n
+            .as_u64()
+            .is_some_and(|v| (1..=u64::from(limit)).contains(&v))
+    {
+        return Err(Fault::local(
+            400,
+            "image_count_limit",
+            "The image count is outside this route's allowed range.",
+        ));
+    }
+    if !route.image_sizes.is_empty()
+        && !options
+            .size
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .is_some_and(|size| route.image_sizes.iter().any(|allowed| allowed == size))
+    {
+        return Err(Fault::local(
+            400,
+            "image_size_unavailable",
+            "Choose an explicit image size allowed on this route.",
+        ));
+    }
     let streamed = options.stream == Some(serde_json::Value::Bool(true));
     let partial = options
         .partial_images
@@ -778,107 +965,7 @@ fn log_locality_cut(request_id: &str) {
         "request_id": request_id,
         "outcome": "cut_by_local_only",
     });
-    let _ = writeln!(io::stdout().lock(), "{event}");
-}
-
-fn catalog(
-    snapshot: &Snapshot,
-    caller: Option<&Caller>,
-    surface: Surface,
-    require_local: bool,
-    meta: &Metadata<'_>,
-) -> Response {
-    const MAX_MODELS: usize = 128;
-    // Reload can cancel cloud dispatch before it publishes the local-only config.
-    let local_only = snapshot.cloud.is_cancelled();
-    let mut routes: Vec<_> = snapshot
-        .config
-        .routes
-        .iter()
-        .filter(|(name, route)| {
-            route.discover
-                && route.surfaces.iter().any(|offered| {
-                    (*offered == Surface::Messages) == (surface == Surface::Messages)
-                })
-                && caller.is_none_or(|caller| caller.permits(name))
-                && locality_fault(route, local_only, require_local).is_none()
-        })
-        .collect();
-    routes.sort_unstable_by_key(|(name, _)| *name);
-
-    let mut digest = Sha256::new();
-    let surface_name = surface.as_str();
-    digest.update(surface_name);
-    digest.update([u8::from(local_only)]);
-    for (_, route) in &routes {
-        digest.update(route.revision.as_bytes());
-    }
-    let revision = format_revision(digest.finalize().into());
-    let data: Vec<_> = routes
-        .iter()
-        .take(MAX_MODELS)
-        .map(|(name, route)| {
-            let surfaces: serde_json::Map<_, _> = route
-                .surfaces
-                .iter()
-                .map(|surface| {
-                    let mode = if *surface == Surface::Chat && route.managed.is_some() {
-                        "managed"
-                    } else {
-                        "raw"
-                    };
-                    (surface.as_str().to_owned(), mode.into())
-                })
-                .collect();
-            serde_json::json!({
-                "id": name,
-                "object": "model",
-                "type": "model",
-                "created": 0,
-                "created_at": "1970-01-01T00:00:00Z",
-                "display_name": name,
-                "owned_by": route.upstream.provider,
-                "provider": route.upstream.provider,
-                "upstream_model": route.upstream_model,
-                "locality": route.locality.as_str(),
-                "surfaces": surfaces,
-                "route_revision": route.revision,
-            })
-        })
-        .collect();
-    let mut body = serde_json::json!({
-        "object": "list",
-        "data": data,
-        "svincolo": {
-            "version": env!("CARGO_PKG_VERSION"),
-            "api_version": 1,
-            "revision": revision,
-            "local_only": local_only,
-            "partial": routes.len() > MAX_MODELS,
-        },
-    });
-    if surface == Surface::Messages {
-        body["first_id"] = data
-            .first()
-            .map_or(serde_json::Value::Null, |model| model["id"].clone());
-        body["last_id"] = data
-            .last()
-            .map_or(serde_json::Value::Null, |model| model["id"].clone());
-        body["has_more"] = serde_json::Value::Bool(false);
-    }
-    let mut response = Response::new(Body::from(body.to_string()));
-    let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        "x-svincolo-revision",
-        HeaderValue::from_str(&revision).expect("hex digest header"),
-    );
-    meta.write_headers(headers, "router", "false");
-    response
+    crate::output::diagnostic(event);
 }
 
 struct ActiveResponse {
@@ -887,7 +974,7 @@ struct ActiveResponse {
     _working: Option<Reservation>,
     native: Option<NativeUsageEvent>,
     cloud_cancel: Option<Pin<Box<WaitForCancellationFutureOwned>>>,
-    request_id: String,
+    completion: crate::telemetry::Completion,
 }
 
 impl http_body::Body for ActiveResponse {
@@ -905,12 +992,23 @@ impl http_body::Body for ActiveResponse {
         {
             self.cloud_cancel = None;
             self.body = Body::empty();
-            log_locality_cut(&self.request_id);
+            self.completion.outcome = "locality_cut";
+            log_locality_cut(&self.completion.id);
             return Poll::Ready(Some(Err(axum::Error::new(io::Error::other(
                 "stream cut by local-only policy",
             )))));
         }
         let frame = Pin::new(&mut self.body).poll_frame(cx);
+        match &frame {
+            Poll::Ready(Some(Ok(f))) => {
+                if let Some(b) = f.data_ref() {
+                    self.completion.frame(b.len());
+                }
+            }
+            Poll::Ready(Some(Err(_))) => self.completion.outcome = "read_error",
+            Poll::Ready(None) => self.completion.outcome = "complete",
+            Poll::Pending => {}
+        }
         if let Some(event) = &mut self.native {
             match &frame {
                 Poll::Ready(Some(Ok(frame))) => {
@@ -921,6 +1019,13 @@ impl http_body::Body for ActiveResponse {
                 Poll::Ready(None) => event.finish(),
                 _ => {}
             }
+        }
+        if self
+            .native
+            .as_ref()
+            .is_some_and(NativeUsageEvent::stream_failed)
+        {
+            self.completion.outcome = "protocol_error";
         }
         frame
     }
@@ -1009,6 +1114,7 @@ struct Upload {
     capacity: usize,
     buffer_limit: usize,
     declared: bool,
+    incremental: bool,
     eof: bool,
     bad_body: Fault,
     deadline: tokio::time::Instant,
@@ -1027,8 +1133,12 @@ impl Upload {
             return Err(TOO_LARGE);
         }
         let capacity = declared.map_or(max, |length| length as usize);
+        let incremental = declared.is_none() && config.incremental_uploads;
         let permit = budget
-            .reserve(capacity.max(1), config.max_buffered_bytes)
+            .reserve(
+                if incremental { 1 } else { capacity.max(1) },
+                config.max_buffered_bytes,
+            )
             .ok_or(BODY_BUDGET)?;
         Ok(Self {
             stream: body.into_data_stream(),
@@ -1036,6 +1146,7 @@ impl Upload {
             permit,
             capacity,
             buffer_limit: config.max_buffered_bytes,
+            incremental,
             declared: declared.is_some(),
             eof: false,
             bad_body,
@@ -1080,7 +1191,11 @@ impl Upload {
             } else {
                 self.capacity
             };
-            self.bytes.reserve_exact(reserve - self.bytes.len());
+            if self.incremental {
+                self.grow(len)?;
+            } else {
+                self.bytes.reserve_exact(reserve - self.bytes.len());
+            }
             self.bytes.extend_from_slice(&chunk);
             if len > limit {
                 break;
@@ -1108,10 +1223,10 @@ impl Upload {
     }
 
     async fn finish(mut self) -> Result<(Bytes, usize), Fault> {
-        if !self.permit.grow_to(self.capacity.max(1), self.buffer_limit) {
+        if !self.incremental && !self.permit.grow_to(self.capacity.max(1), self.buffer_limit) {
             return Err(BODY_BUDGET);
         }
-        if !self.eof {
+        if !self.incremental && !self.eof {
             self.bytes.reserve_exact(self.capacity - self.bytes.len());
         }
         tokio::time::timeout_at(self.deadline, self.read_remaining())
@@ -1122,7 +1237,7 @@ impl Upload {
         }
         // Compact short, unknown-length bodies while both initialized copies
         // still fit inside the original full-body reservation.
-        if !self.declared && self.bytes.len() <= self.capacity / 2 {
+        if !self.incremental && !self.declared && self.bytes.len() <= self.capacity / 2 {
             self.bytes.shrink_to_fit();
         }
         let retained = self.retained();
@@ -1136,8 +1251,26 @@ impl Upload {
         ))
     }
 
+    fn grow(&mut self, len: usize) -> Result<(), Fault> {
+        if len <= self.bytes.capacity() {
+            return Ok(());
+        }
+        let target = len
+            .checked_next_power_of_two()
+            .unwrap_or(self.capacity)
+            .min(self.capacity);
+        if !self.permit.grow_to(target, self.buffer_limit) {
+            return Err(BODY_BUDGET);
+        }
+        self.bytes.reserve_exact(target - self.bytes.len());
+        Ok(())
+    }
+
     async fn read_remaining(&mut self) -> Result<(), Fault> {
         while let Some(chunk) = self.next().await? {
+            if self.incremental {
+                self.grow(self.bytes.len() + chunk.len())?;
+            }
             self.bytes.extend_from_slice(&chunk);
         }
         Ok(())
@@ -1248,6 +1381,9 @@ impl Metadata<'_> {
     }
 
     fn write_headers(&self, headers: &mut HeaderMap, origin: &'static str, reached: &'static str) {
+        if let Ok(revision) = HeaderValue::from_str(crate::BUILD_REVISION) {
+            headers.insert("x-svincolo-build", revision);
+        }
         headers.insert("x-svincolo-origin", HeaderValue::from_static(origin));
         headers.insert(
             "x-svincolo-provider-reached",
@@ -1299,6 +1435,21 @@ impl Metadata<'_> {
     }
 
     fn error_with_details(&self, fault: Fault, details: Option<serde_json::Value>) -> Response {
+        crate::telemetry::rejected();
+        if fault.status == 429 {
+            let constraint = match (fault.code, fault.message) {
+                ("body_budget_exhausted", "Managed work exceeds the buffer budget.") => {
+                    "managed_work_bytes"
+                }
+                ("body_budget_exhausted", _) => "request_bytes",
+                ("queue_full", "The queued byte budget is exhausted.") => "queued_bytes",
+                ("queue_full", _) => "queue_slots",
+                ("server_busy", _) => "active_slots",
+                (other, _) => other,
+            };
+            let event = serde_json::json!({"event":"admission_refused","request_id":self.id,"reason":fault.code,"constraint":constraint,"attempts":self.attempts});
+            crate::output::diagnostic(event);
+        }
         let kind = match fault.status {
             401 => "authentication_error",
             402 => "billing_error",
@@ -1306,7 +1457,7 @@ impl Metadata<'_> {
             404 => "not_found_error",
             408 | 504 => "timeout_error",
             413 => "request_too_large",
-            400 | 409 | 415 => "invalid_request_error",
+            400 | 405 | 409 | 415 => "invalid_request_error",
             429 => "rate_limit_error",
             503 => "overloaded_error",
             _ => "api_error",
@@ -1373,7 +1524,14 @@ discover = true
             if local_only {
                 cloud.cancel();
             }
-            let response = catalog(&snapshot, None, Surface::Chat, false, &meta);
+            let response = catalog(
+                &snapshot,
+                None,
+                Surface::Chat,
+                false,
+                &meta,
+                &"/v1/models".parse().unwrap(),
+            );
             let body = axum::body::to_bytes(response.into_body(), 4096)
                 .await
                 .unwrap();
@@ -1394,9 +1552,12 @@ discover = true
             grace_s: 1,
             local_only: true,
             max_body_bytes: 4,
+            incremental_uploads: false,
             max_buffered_bytes: 4,
             routes: Default::default(),
             callers: Vec::new(),
+            warnings: Vec::new(),
+            disabled_routes: Vec::new(),
         };
         let budget = Arc::new(Capacity::default());
         let Ok((body, retained)) =
@@ -1423,5 +1584,36 @@ discover = true
                 .await
                 .is_ok()
         );
+        let mut config = config;
+        config.incremental_uploads = true;
+        config.max_body_bytes = 16 << 20;
+        config.max_buffered_bytes = 16 << 20;
+        let mut bodies = vec![];
+        for _ in 0..16 {
+            bodies.push(
+                read_body(&config, &budget, Body::from(vec![0; 4096]), None, BAD_BODY)
+                    .await
+                    .ok()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(budget.used(), 16 * 4096);
+        let other = budget
+            .reserve(
+                config.max_buffered_bytes - budget.used() - 3,
+                config.max_buffered_bytes,
+            )
+            .unwrap();
+        assert_eq!(
+            read_body(&config, &budget, Body::from("abcd"), None, BAD_BODY)
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "body_budget_exhausted"
+        );
+        drop(other);
+        drop(bodies);
+        assert_eq!(budget.used(), 0);
     }
 }

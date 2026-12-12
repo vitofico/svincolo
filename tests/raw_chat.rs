@@ -1,10 +1,6 @@
-use std::{
-    fs, io,
-    net::{Ipv4Addr, SocketAddrV4},
-    process::{Child, Command, Stdio},
-    sync::Arc,
-    time::Duration,
-};
+mod support;
+use std::{fs, io, net::Ipv4Addr, sync::Arc};
+use support::{Gateway, WAIT};
 
 use axum::{
     Router,
@@ -18,15 +14,13 @@ use futures_util::{StreamExt, stream};
 use tokio::{
     net::TcpListener,
     sync::{Notify, mpsc, oneshot},
-    task::JoinHandle,
-    time::{sleep, timeout},
+    time::timeout,
 };
 
 const CHAT: &str = "/v1/chat/completions";
 const CALLER_KEY: &str = "svincolo_test_caller";
 const UPSTREAM_KEY: &str = "fake_provider_secret";
 const BODY: &str = r#"{"model":"chat:test","messages":[],"unknown": {"model": "nested"}}"#;
-const WAIT: Duration = Duration::from_secs(5);
 
 struct Seen {
     uri: String,
@@ -95,17 +89,12 @@ async fn provider(State(mock): State<Arc<Mock>>, req: Request) -> Response {
 }
 
 struct Fixture {
-    router: Child,
-    mock: JoinHandle<()>,
+    gateway: Gateway,
     calls: mpsc::UnboundedReceiver<Seen>,
-    client: reqwest::Client,
-    base_url: String,
-    _directory: tempfile::TempDir,
 }
 
 impl Fixture {
     async fn start(reply: Reply) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let upstream_addr = upstream.local_addr().unwrap();
         let (calls_tx, calls) = mpsc::unbounded_channel();
@@ -122,18 +111,13 @@ impl Fixture {
         fs::write(&upstream_key, format!("{UPSTREAM_KEY}\n")).unwrap();
         let caller_key = serde_json::to_string(caller_key.to_str().unwrap()).unwrap();
         let upstream_key = serde_json::to_string(upstream_key.to_str().unwrap()).unwrap();
-        let reservation = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = reservation.local_addr().unwrap().port();
-        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-        let config = directory.path().join("svincolo.toml");
         fs::write(
-            &config,
-            format!(
-                r#"version = 1
-
-[server]
-listen = "{addr}"
-max_body_bytes = 1024
+            directory.path().join("limits.json"),
+            r#"{"app":{},"provider":{}}"#,
+        )
+        .unwrap();
+        let settings = format!(
+            r#"max_body_bytes = 1024
 max_buffered_bytes = 4096
 
 [[upstream]]
@@ -166,62 +150,17 @@ name = "test"
 key_file = {caller_key}
 routes = ["chat:test", "chat:cloud"]
 "#
-            ),
-        )
-        .unwrap();
-        drop(reservation);
-        fs::write(
-            directory.path().join("limits.json"),
-            r#"{"app":{},"provider":{}}"#,
-        )
-        .unwrap();
-        let router = Command::new(env!("CARGO_BIN_EXE_svincolo"))
-            .env("SVINCOLO_SPEND_DIR", directory.path())
-            .args(["serve", "--config"])
-            .arg(config)
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut fixture = Self {
-            router,
-            mock,
+        );
+        Self {
+            gateway: Gateway::start(directory, settings, mock).await,
             calls,
-            client: reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(WAIT)
-                .build()
-                .unwrap(),
-            base_url: format!("http://{addr}"),
-            _directory: directory,
-        };
-
-        timeout(WAIT, async {
-            let ready = format!("{}/readyz", fixture.base_url);
-            loop {
-                if let Some(status) = fixture.router.try_wait().unwrap() {
-                    panic!("Svincolo exited during startup: {status}");
-                }
-                if fixture
-                    .client
-                    .get(&ready)
-                    .send()
-                    .await
-                    .is_ok_and(|r| r.status() == StatusCode::OK)
-                {
-                    break;
-                }
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("Svincolo did not become ready");
-        fixture
+        }
     }
 
     fn chat(&self, path: &str) -> reqwest::RequestBuilder {
-        self.client
-            .post(format!("{}{path}", self.base_url))
+        self.gateway
+            .client
+            .post(format!("{}{path}", self.gateway.base_url))
             .header("content-type", "application/json")
     }
 
@@ -237,14 +176,6 @@ routes = ["chat:test", "chat:cloud"]
             self.calls.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = self.router.kill();
-        let _ = self.router.wait();
-        self.mock.abort();
     }
 }
 
@@ -467,7 +398,7 @@ async fn refuses_redirects_and_redacts_provider_credentials() {
 #[tokio::test]
 async fn provider_cap_refuses_before_forward_and_clearing_it_restores_access() {
     let mut fx = Fixture::start(Reply::Bytes).await;
-    let dir = fx._directory.path();
+    let dir = fx.gateway.directory.path();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -486,6 +417,7 @@ async fn provider_cap_refuses_before_forward_and_clearing_it_restores_access() {
     assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
     assert_eq!(response.headers()["x-svincolo-provider-reached"], "false");
     assert!(response.text().await.unwrap().contains("spend_cap_reached"));
+    assert!(fx.gateway.events("native_usage").is_empty());
     fs::write(dir.join("limits.json"), r#"{"app":{},"provider":{}}"#).unwrap();
     let response = send().await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);

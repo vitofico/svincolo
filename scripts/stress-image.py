@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the exact Linux release executable against a local HTTP mock."""
+"""Run the gateway executable against a local HTTP mock."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from hashlib import sha256
@@ -44,16 +44,18 @@ PINNED_HASH = sha256(PINNED_PREFIX + AUDIO_DATA + AUDIO_END).digest()
 
 
 class Mock(ThreadingHTTPServer):
+    audio_requests: Queue
     request_queue_size = 256
     daemon_threads = True
 
 
 class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *_args):
+    def log_message(self, format, *args):
         pass
 
     def do_POST(self):
         if self.path == AUDIO:
+            assert isinstance(self.server, Mock)
             self.server.audio_requests.put(None)
             length = int(self.headers["Content-Length"])
             if length != PINNED_LENGTH or self.headers["Content-Type"] != AUDIO_TYPE:
@@ -113,6 +115,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def rss(pid, field="VmRSS"):
+    if sys.platform != "linux":
+        return None
     lines = Path(f"/proc/{pid}/status").read_text().splitlines()
     return 1024 * int(next(line.split()[1] for line in lines if line.startswith(field + ":")))
 
@@ -158,14 +162,17 @@ def stalled_upload(port):
 def exercise(port, pid):
     status(port, 200)
     idle = rss(pid)
-    assert idle < 20 * MIB, idle
+    if idle is not None:
+        assert idle < 20 * MIB, idle
     with ThreadPoolExecutor(max_workers=32) as pool:
         streams = list(pool.map(lambda _: held_stream(port), range(STREAMS)))
     try:
         status(port, 429, "server_busy")
-        peak = max(rss(pid) for _ in range(4))
-        per_stream = (peak - idle) / STREAMS
-        assert per_stream <= 80_000, (idle, peak, per_stream)
+        peak = per_stream = None
+        if idle is not None:
+            peak = max(rss(pid) for _ in range(4))
+            per_stream = (peak - idle) / STREAMS
+            assert per_stream <= 80_000, (idle, peak, per_stream)
     finally:
         release.set()
         for conn, reply in streams:
@@ -290,7 +297,8 @@ def exercise_mixed(port, pid, mock):
                 assert reply.read() == b"{}"
         assert mock.audio_requests.qsize() == 4
         peak = rss(pid, "VmHWM")
-        assert peak < 96 * MIB, peak
+        if peak is not None:
+            assert peak < 96 * MIB, peak
 
         release.set()
         for reply in streams:
@@ -341,6 +349,7 @@ surfaces = {{ transcriptions = "raw" }}
             [str(Path(binary).resolve()), "serve", "--config", str(path)],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         ) as process:
+            assert process.stderr is not None
             try:
                 assert select.select([process.stderr], [], [], 3)[0], "no listening message"
                 line = process.stderr.readline().decode().strip()
@@ -348,9 +357,11 @@ surfaces = {{ transcriptions = "raw" }}
                 port = int(line.rsplit(":", 1)[1])
                 status(port, 200, path="/readyz")
                 start_ms = (monotonic() - started) * 1000
-                assert start_ms < 100, start_ms
+                if sys.platform == "linux":
+                    assert start_ms < 100, start_ms
                 evidence = exercise(port, process.pid)
                 evidence["mixed_load"] = exercise_mixed(port, process.pid, mock)
+                evidence["linux_budgets_enforced"] = sys.platform == "linux"
                 evidence["startup_ms"] = round(start_ms, 2)
                 print(json.dumps(evidence, indent=2))
             finally:

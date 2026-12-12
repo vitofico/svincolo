@@ -1,0 +1,354 @@
+"""Loopback-only cross-component policy and telemetry regressions."""
+from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import runpy
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = Path(os.environ.get("SVINCOLO_TEST_BIN", ROOT / "target/debug/svincolo")).resolve()
+Mock = runpy.run_path(str(ROOT / "scripts/mock-clients.py"))["Mock"]
+CHAT = "/v1/chat/completions"
+IMAGE = "/v1/images/generations"
+BASIC = {"model": "chat", "messages": [{"role": "user", "content": "synthetic input"}]}
+
+
+def wait_for(predicate):
+    for _ in range(150):
+        if predicate():
+            return
+        time.sleep(.025)
+    raise AssertionError("operational snapshot did not converge")
+
+
+@contextmanager
+def router(upstream="", caller="", on_call=None, buffered=False, server=""):
+    calls = []
+
+    def observe(path, body):
+        calls.append(path)
+        if on_call:
+            on_call()
+
+    with tempfile.TemporaryDirectory() as tmp, Mock(0, on_call=observe) as mock:
+        thread = threading.Thread(target=mock.serve_forever, kwargs={"poll_interval": .025}, daemon=True)
+        thread.start()
+        folder = Path(tmp)
+        config = folder / "test.toml"
+        (folder / "test.key").write_text("only-a-fixture")
+        (folder / "provider.key").write_text("mock-only")
+        (folder / "limits.json").write_text('{"app":{},"provider":{}}')
+        config.write_text(f"""version=1
+[server]
+listen="127.0.0.1:0"
+drain_delay_s=0
+grace_s=2
+{server}
+[[upstream]]
+name="provider"
+kind="openai"
+base_url="http://127.0.0.1:{mock.server_port}/v1"
+key_file="provider.key"
+{upstream}
+[[route]]
+name="chat"
+upstream="provider"
+locality="local"
+surfaces={{chat="raw",images="raw",transcriptions="raw"}}
+max_images=2
+image_sizes=["512x512"]
+max_audio_bytes=4
+[[route]]
+name="strict"
+upstream="provider"
+locality="local"
+surfaces={{chat="managed"}}
+[[caller]]
+name="example"
+routes=["*"]
+key_file="test.key"
+{caller}
+""")
+        status = folder / "status.json"
+        metrics = folder / "metrics.prom"
+        output = folder / "events.log"
+        with output.open("w") as stream:
+            proc = subprocess.Popen([str(BIN), "serve", "--config", str(config)], stdout=subprocess.PIPE if buffered else stream,
+                                    stderr=subprocess.PIPE, text=True, env={
+                                        "SVINCOLO_BUFFER_LOGS": str(int(buffered)),
+                                        "SVINCOLO_SPEND_DIR": tmp, "SVINCOLO_STATUS_FILE": str(status),
+                                        "SVINCOLO_METRICS_FILE": str(metrics)})
+            assert proc.stderr is not None
+            try:
+                line = proc.stderr.readline()
+                assert "listening on" in line, line
+                port = int(line.rsplit(":", 1)[1])
+
+                def call(path=CHAT, data=None, method="POST", headers=None):
+                    conn = HTTPConnection("127.0.0.1", port, timeout=4)
+                    try:
+                        body = data if isinstance(data, bytes) else json.dumps(data or BASIC)
+                        conn.request(method, path, body if method == "POST" else None,
+                                     {"Content-Type": "application/json", "Authorization": "Bearer only-a-fixture",
+                                      **(headers or {})})
+                        res = conn.getresponse()
+                        return res.status, res.read(), res.headers
+                    finally:
+                        conn.close()
+
+                yield call, calls, folder, proc, mock
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+                proc.stderr.close()
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                mock.shutdown()
+
+
+@unittest.skipUnless(BIN.is_file(), "build Svincolo first")
+class RuntimePolicy(unittest.TestCase):
+    def test_denial_never_debits_rate_or_dispatches(self):
+        for scope in ("caller", "upstream"):
+            for stale in (False, True):
+                with self.subTest(scope=scope, stale=stale), router(**{scope: "requests_per_minute=1"}) as (call, calls, folder, _, _):
+                    limits = folder / "limits.json"
+                    now = int(time.time())
+                    limits.write_text('{"app":{"example":{"period":"day","hard":1}},"provider":{}}')
+                    (folder / "usage.json").write_text(json.dumps({
+                        "recorded_at": now - (200 if stale else 0),
+                        "periods": {"day": {"start": now - 60, "end": now + 60,
+                                            "app": {"example": 1}, "provider": {}}}}))
+                    self.assertEqual(call()[0], 503 if stale else 402)
+                    self.assertFalse(calls)
+                    limits.write_text('{"app":{},"provider":{}}')
+                    self.assertEqual(call()[0], 200)
+                    self.assertEqual(call()[0], 429)
+                    self.assertEqual(calls, [CHAT])
+
+    def test_media_bounds_methods_and_limits(self):
+        with router() as (call, calls, _, _, _):
+            status, _, headers = call(method="GET")
+            self.assertEqual((status, headers["Allow"]), (405, "POST"))
+            self.assertEqual(call("/v1/models")[2]["Allow"], "GET")
+            self.assertEqual(call("/absent")[0], 404)
+            self.assertEqual(call(headers={"x-svincolo-timeout-ms": "0"})[0], 400)
+            for n, size in [(3, "512x512"), (1, "other")]:
+                self.assertEqual(call(IMAGE, {"model": "chat", "n": n, "size": size})[0], 400)
+            for payload, code in [(b"12345", 413), (b"1234", 200)]:
+                data = (b'--form\r\nContent-Disposition: form-data; name="model"\r\n\r\nchat\r\n'
+                        b'--form\r\nContent-Disposition: form-data; name="file"; filename="clip.wav"\r\n\r\n'
+                        + payload + b'\r\n--form--\r\n')
+                self.assertEqual(call("/v1/audio/transcriptions", data,
+                                      headers={"Content-Type": "multipart/form-data; boundary=form"})[0], code)
+            self.assertEqual(call(IMAGE, {"model": "chat", "n": 2, "size": "512x512"})[0], 200)
+            self.assertEqual(calls, ["/v1/audio/transcriptions", IMAGE])
+
+    def test_reload_status_terminal_events_and_fixed_cardinality(self):
+        with router() as (call, _, folder, proc, mock):
+            path = folder / "status.json"
+            config = folder / "test.toml"
+            def state():
+                return json.loads(path.read_text())
+            wait_for(path.is_file)
+            valid = config.read_bytes()
+            self.assertEqual(state()["applied_config_sha256"], hashlib.sha256(valid).hexdigest())
+            config.write_text("version = 100")
+            proc.send_signal(signal.SIGHUP)
+            wait_for(lambda: state()["rejection_reason"])
+            self.assertEqual(state()["generation"], 1)
+            self.assertEqual(state()["rejected_config_sha256"], hashlib.sha256(config.read_bytes()).hexdigest())
+            mock.scenario = "late-error"
+            self.assertEqual(call()[0], 200)
+            config.write_bytes(valid + b"\n")
+            proc.send_signal(signal.SIGHUP)
+            wait_for(lambda: state()["generation"] == 2)
+            self.assertIsNone(state()["rejection_reason"])
+            mock.scenario = "success"
+            self.assertEqual(call()[0], 200)
+            metrics = folder / "metrics.prom"
+            wait_for(lambda: "svincolo_attempts_total 2\n" in metrics.read_text())
+            self.assertNotIn("example", metrics.read_text())
+            events = [json.loads(row) for row in (folder / "events.log").read_text().splitlines()]
+            self.assertEqual([row["outcome"] for row in events if row["event"] == "response_end"],
+                             ["protocol_error", "complete"])
+
+    def test_deadline_and_retry_budget(self):
+        with router(on_call=lambda: time.sleep(.35)) as (call, calls, *rest):
+            status, _, headers = call(headers={"x-svincolo-timeout-ms": "120"})
+            self.assertEqual(status, 504)
+            self.assertEqual(headers["x-svincolo-provider-reached"], "unknown")
+            self.assertEqual(calls, [CHAT])
+        with router(upstream="max_concurrent_retries=0") as (call, calls, _, _, mock):
+            mock.scenario = "format-refusal"
+            format_ = {"type": "json_schema", "json_schema": {"name": "sample", "strict": True,
+                        "schema": {"type": "object", "properties": {}, "additionalProperties": False}}}
+            status, data, headers = call(data=dict(BASIC, model="strict", response_format=format_))
+            self.assertEqual(status, 429, data)
+            self.assertEqual(headers["x-svincolo-attempts"], "1")
+            self.assertEqual(json.loads(data)["error"]["code"], "retry_concurrency_limit")
+            self.assertEqual(calls, [CHAT])
+
+    def test_slow_output_bounds_dispatch_and_recovers(self):
+        events = []
+        with router(buffered=True) as (call, calls, folder, proc, _):
+            pipe = proc.stdout
+            assert pipe is not None
+            for _ in range(1500):
+                status, data, _headers = call()
+                if status == 503:
+                    self.assertEqual(json.loads(data)["error"]["code"], "accounting_backpressure")
+                    break
+                self.assertEqual(status, 200)
+            else:
+                self.fail("expected bounded accounting backpressure")
+            before = len(calls)
+            time.sleep(5)
+            self.assertEqual(call()[0], 503)
+            self.assertEqual(len(calls), before)
+            metrics = (folder / "metrics.prom").read_text()
+            self.assertRegex(metrics, r"svincolo_log_refused_total [1-9]")
+            self.assertRegex(metrics, r"svincolo_log_dropped_total [1-9]")
+            def collect():
+                for line in pipe:
+                    event = json.loads(line)
+                    if event["event"] == "native_usage":
+                        events.append(event["request_id"])
+            reader = threading.Thread(target=collect, daemon=True)
+            reader.start()
+            wait_for(lambda: len(events) == before)
+            self.assertEqual(call()[0], 200)
+            start = time.monotonic()
+            proc.terminate()
+            proc.wait(timeout=3)
+            reader.join(1)
+            self.assertLess(time.monotonic() - start, 2)
+            self.assertFalse(reader.is_alive())
+            self.assertEqual(len(events), len(calls))
+            self.assertEqual(len(set(events)), len(calls))
+
+    @staticmethod
+    def structured():
+        schema = {"type": "json_schema", "json_schema": {"name": "sample", "strict": True,
+                  "schema": {"type": "object", "properties": {}, "additionalProperties": False}}}
+        return dict(BASIC, model="strict", response_format=schema)
+
+    def test_format_fallback_shares_initial_deadline(self):
+        with router(on_call=lambda: time.sleep(.8)) as (call, calls, _, _, mock):
+            mock.scenario = "format-refusal"
+            start = time.monotonic()
+            status, _, headers = call(data=self.structured(), headers={"x-svincolo-timeout-ms": "1000"})
+            self.assertEqual(status, 504)
+            self.assertLess(time.monotonic() - start, 1.5)
+            self.assertEqual(headers["x-svincolo-attempts"], "2")
+            self.assertEqual(len(calls), 2)
+
+    def test_concurrent_retry_ceiling(self):
+        gate = threading.Event()
+        with router(upstream="max_concurrent_retries=2") as (call, calls, _, _, mock):
+            mock.scenario = "format-refusal"
+            def observe(path, raw):
+                if json.loads(raw).get("response_format", {}).get("type") == "json_schema":
+                    calls.append("initial")
+                else:
+                    calls.append("repeat")
+                    gate.wait(3)
+            mock.on_call = observe
+            with ThreadPoolExecutor(max_workers=20) as pool:
+                results = [pool.submit(call, data=self.structured()) for _ in range(20)]
+                try:
+                    wait_for(lambda: sum(f.done() for f in results) >= 18)
+                    self.assertEqual(calls.count("repeat"), 2)
+                    self.assertEqual(calls.count("initial"), 20)
+                finally:
+                    gate.set()
+                replies = [future.result() for future in results]
+                self.assertEqual(sum(r[0] == 429 for r in replies), 18)
+                self.assertEqual(sum(r[2]["x-svincolo-attempts"] == "2" for r in replies), 2)
+
+    def test_constraints(self):
+        size = "max_body_bytes=1048576\nmax_buffered_bytes=1048576"
+        for reason, server, upstream in [
+            ("active_slots", "max_in_flight=1", ""),
+            ("queued_bytes", size, "max_concurrent=1\nqueue_limit=3"),
+            ("managed_work_bytes", size, ""),
+        ]:
+            gate = threading.Event()
+            with router(server=server, upstream=upstream, on_call=lambda: gate.wait(3)) as (call, calls, root, *_):
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    if reason == "managed_work_bytes":
+                        self.assertEqual(call(data=dict(BASIC, model="strict"))[0], 429)
+                        self.assertFalse(calls)
+                    else:
+                        first = pool.submit(call)
+                        try:
+                            wait_for(lambda: len(calls) == 1)
+                            self.assertEqual(call()[0], 429)
+                            self.assertEqual(len(calls), 1)
+                        finally:
+                            gate.set()
+                        self.assertEqual(first.result()[0], 200)
+                rows = (root / "events.log").read_text()
+                self.assertNotIn("synthetic input", rows)
+                self.assertEqual([r["constraint"] for r in map(json.loads, rows.splitlines())
+                                  if r["event"] == "admission_refused"], [reason])
+
+    def test_shutdown_summaries(self):
+        for trigger in ("drained", "second_signal", "grace_expired"):
+            gate = threading.Event()
+            with router(on_call=lambda: gate.wait(4)) as (call, calls, _, proc, _mock):
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    if trigger != "drained":
+                        pool.submit(call)
+                        wait_for(lambda: len(calls) == 1)
+                    proc.terminate()
+                    if trigger == "second_signal":
+                        time.sleep(.15)
+                        proc.send_signal(signal.SIGINT)
+                    try:
+                        proc.wait(timeout=3)
+                        assert proc.stderr is not None
+                        summary = [json.loads(row) for row in proc.stderr if row.startswith("{")]
+                        self.assertEqual(len(summary), 1)
+                        self.assertEqual(summary[0]["trigger"], trigger)
+                        if trigger == "drained":
+                            self.assertEqual((summary[0]["active"], summary[0]["queued"]), (0, 0))
+                    finally:
+                        gate.set()
+
+    def test_unknown_reservation_reconciles_and_restart_is_process_local(self):
+        def enable(folder):
+            (folder / "limits.json").write_text(json.dumps({
+                "app": {"example": {"period": "day", "hard": 10, "reserve_micro_usd": 6}},
+                "provider": {}}))
+            now = int(time.time())
+            path = folder / "usage.json"
+            state = {"recorded_at": now, "periods": {
+                "day": {"start": now - 60, "end": now + 60, "app": {}, "provider": {}}}}
+            path.write_text(json.dumps(state))
+            return path, state
+
+        with router() as (call, calls, folder, _, _mock):
+            path, state = enable(folder)
+            status, _, headers = call()
+            self.assertEqual(status, 200)
+            self.assertEqual(call()[0], 402)
+            self.assertEqual(len(calls), 1)
+            state["priced_request_ids"] = [headers["x-svincolo-request-id"]]
+            state["periods"]["day"]["app"]["example"] = 4
+            path.write_text(json.dumps(state))
+            self.assertEqual(call()[0], 200)
+            self.assertEqual(call()[0], 402)
+        with router() as (call, _calls, folder, _, _mock):
+            path, _empty = enable(folder)
+            path.write_text(json.dumps(state))
+            self.assertEqual(call()[0], 200)

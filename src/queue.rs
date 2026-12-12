@@ -29,6 +29,7 @@ struct State {
     sequence: u64,
     waiting: HashMap<u64, Waiting>,
     running: HashMap<String, usize>,
+    retrying: usize,
 }
 
 struct Waiting {
@@ -36,6 +37,7 @@ struct Waiting {
     limit: Option<(Arc<Capacity>, usize)>,
     priority: Priority,
     ready_at: Instant,
+    aged_at: Option<Instant>,
     phase: Phase,
 }
 
@@ -61,6 +63,7 @@ struct Running {
     upstream: Arc<Capacity>,
     caller: String,
     slot: Option<Reservation>,
+    retry: bool,
 }
 
 impl Drop for Running {
@@ -75,8 +78,17 @@ impl Drop for Running {
         if *active == 0 {
             state.running.remove(&self.caller);
         }
+        if self.retry {
+            state.retrying -= 1;
+        }
         drop(self.slot.take());
         queue.changed.notify_waiters();
+    }
+}
+
+impl Queue {
+    pub fn depth(&self) -> usize {
+        self.state.lock().unwrap().waiting.len()
     }
 }
 
@@ -94,7 +106,11 @@ impl State {
             .min_by_key(|(id, entry)| {
                 (
                     entry.phase,
-                    entry.priority,
+                    if entry.aged_at.is_some_and(|at| now >= at) {
+                        Priority::Interactive
+                    } else {
+                        entry.priority
+                    },
                     self.running.get(&entry.caller).copied().unwrap_or(0),
                     **id,
                 )
@@ -126,6 +142,7 @@ pub struct Slots {
     pub active: Option<Reservation>,
     pub caller: Option<Reservation>,
     running: Option<Running>,
+    pub liability: Option<crate::spend::Completion>,
 }
 
 impl Slots {
@@ -145,6 +162,7 @@ impl Slots {
 pub struct Wait<'a> {
     pub limit: usize,
     pub duration: Duration,
+    pub aging: Option<Duration>,
     pub priority: Priority,
     pub budget: &'a Arc<Capacity>,
     pub bytes: usize,
@@ -187,9 +205,24 @@ impl From<RateLimited> for Blocked {
 }
 
 impl Dispatch<'_> {
-    pub async fn admit(&mut self) -> Result<(), Failure> {
-        if self.slots.dispatched() {
-            return self.charge();
+    pub async fn admit(&mut self, retry_limit: Option<usize>) -> Result<(), Failure> {
+        if let Some(running) = self.slots.running.as_mut() {
+            if let Some(limit) = retry_limit
+                && !running.retry
+            {
+                let mut state = running.upstream.queue.state.lock().unwrap();
+                if state.retrying >= limit {
+                    return Err(refusal(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "retry_concurrency_limit",
+                        "The upstream retry allowance is in use.",
+                        1,
+                    ));
+                }
+                state.retrying += 1;
+                running.retry = true;
+            }
+            return self.charge().map_err(|blocked| blocked.failure);
         }
         self.admit_phase(Phase::Dispatch, || {}).await
     }
@@ -234,7 +267,10 @@ impl Dispatch<'_> {
             .wait
             .budget
             .reserve(self.wait.bytes, self.wait.max_bytes)
-            .ok_or(QUEUE_FULL)?;
+            .ok_or(Failure {
+                message: "The queued byte budget is exhausted.",
+                ..QUEUE_FULL
+            })?;
         before_wait();
         self.slots = Slots::default();
         let ticket = {
@@ -259,7 +295,10 @@ impl Dispatch<'_> {
                         .as_ref()
                         .map(|caller| (Arc::clone(caller.limit.capacity), caller.limit.max)),
                     priority: self.wait.priority,
-                    ready_at: now + blocked.wait.unwrap_or_default(),
+                    // Recheck under the refund subscription below. The initial
+                    // rejection may already be obsolete after before_wait().
+                    ready_at: now,
+                    aged_at: self.wait.aging.map(|after| now + after),
                     phase,
                 },
             );
@@ -269,6 +308,10 @@ impl Dispatch<'_> {
         let caller_capacity = self.caller.as_ref().map(|caller| caller.limit.capacity);
         let peer_closed = self.peer.closed();
         tokio::pin!(peer_closed);
+        // Preserve the subscription across unrelated queue wakes. Otherwise a
+        // refund between loop iterations could leave a stale ready_at cached.
+        let refunded = self.rate.refund_notified();
+        tokio::pin!(refunded);
         loop {
             let queue_change = queue.changed.notified();
             let global_change = self.active.capacity.changed.notified();
@@ -319,6 +362,12 @@ impl Dispatch<'_> {
                 biased;
                 _ = self.drain.wait_for(|draining| *draining) => return Err(DRAINING),
                 () = &mut peer_closed => return Err(DISCONNECTED),
+                () = &mut refunded, if ready_at > now => {
+                    refunded.set(self.rate.refund_notified());
+                    // Only invalidate our cached wait. The normal admission path
+                    // rechecks both balances and preserves queue priority.
+                    queue.state.lock().unwrap().waiting.get_mut(&ticket.id).unwrap().ready_at = Instant::now();
+                }
                 () = queue_change => {},
                 () = global_change => {},
                 () = caller_change => {},
@@ -360,6 +409,7 @@ impl Dispatch<'_> {
                 upstream: Arc::clone(self.upstream.capacity),
                 caller: name,
                 slot: Some(upstream),
+                retry: false,
             });
         } else {
             if self.peer.is_closed() {
@@ -414,9 +464,11 @@ impl Dispatch<'_> {
         }
     }
 
-    fn charge(&mut self) -> Result<(), Failure> {
+    // Keep the rate wait duration through initial admission. Converting to
+    // Failure here would discard it and immediately retry on slot releases.
+    fn charge(&mut self) -> Result<(), Blocked> {
         if self.peer.is_closed() {
-            return Err(DISCONNECTED);
+            return Err(DISCONNECTED.into());
         }
         self.rate
             .charge(std::time::Instant::now())
@@ -487,6 +539,86 @@ const DISCONNECTED: Failure = Failure {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn refunded_debit_wakes_queued_caller_or_upstream_without_a_slot_release() {
+        use crate::rate::Rate;
+        use std::num::NonZeroU32;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let peer = ClientSocket::new(listener.accept().await.unwrap().0);
+        let (_drain, rx) = watch::channel(false);
+        for caller_blocked in [false, true] {
+            let active = Arc::new(Capacity::default());
+            let caller = Arc::new(Capacity::default());
+            let upstream = Arc::new(Capacity::default());
+            let budget = Arc::new(Capacity::default());
+            let rate = |limited: bool| Rate {
+                per_minute: NonZeroU32::new(u32::from(limited)),
+                burst: NonZeroU32::new(u32::from(limited)),
+                generation: 1,
+                effective_at: std::time::Instant::now(),
+            };
+            let make = || {
+                AttemptBudget::new(
+                    Some((&caller.rate, rate(caller_blocked))),
+                    (&upstream.rate, rate(!caller_blocked)),
+                )
+            };
+            let mut first = make();
+            assert!(first.charge(std::time::Instant::now()).is_ok());
+            let mut second = Dispatch {
+                active: Limit {
+                    capacity: &active,
+                    max: 2,
+                },
+                caller: Some(CallerLimit {
+                    name: "test",
+                    limit: Limit {
+                        capacity: &caller,
+                        max: 2,
+                    },
+                    over_limit: OverLimit::Queue,
+                }),
+                upstream: Limit {
+                    capacity: &upstream,
+                    max: 2,
+                },
+                wait: Wait {
+                    limit: 1,
+                    duration: Duration::from_secs(2),
+                    aging: None,
+                    priority: Priority::Interactive,
+                    budget: &budget,
+                    bytes: 1,
+                    max_bytes: 10,
+                    resumed: None,
+                },
+                slots: Slots::default(),
+                rate: make(),
+                drain: rx.clone(),
+                peer: &peer,
+            };
+            let admission = second.admit(None);
+            tokio::pin!(admission);
+            assert!(futures_util::poll!(&mut admission).is_pending());
+            assert_eq!(upstream.queue.depth(), 1);
+            // The first attempt failed its ledger check before committing.
+            drop(first);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), admission)
+                    .await
+                    .unwrap()
+                    .is_ok()
+            );
+            assert_eq!(upstream.queue.depth(), 0);
+            assert_eq!(budget.used(), 0);
+        }
+    }
+
     #[test]
     fn ranks_priority_then_fewer_running_then_arrival_and_skips_blocked_callers() {
         let now = Instant::now();
@@ -507,6 +639,7 @@ mod tests {
                     priority,
                     limit: (id == 2).then(|| (Arc::clone(&blocked), 1)),
                     ready_at: now,
+                    aged_at: None,
                     phase: Phase::Dispatch,
                 },
             );
@@ -523,5 +656,54 @@ mod tests {
         assert_eq!(queue.next(now + Duration::from_millis(1)), Some(4));
         queue.waiting.get_mut(&4).unwrap().phase = Phase::Upload;
         assert_eq!(queue.next(now + Duration::from_millis(1)), Some(1));
+    }
+
+    #[test]
+    fn seeded_schedules_match_independent_fifo_and_aging_oracle() {
+        let now = Instant::now();
+        for seed in 0..100u64 {
+            let mut queue = State::default();
+            let mut expected = Vec::new();
+            for id in 0..24 {
+                let bits = (id * 17 + seed * 31) % 89;
+                let priority = if bits % 3 == 0 {
+                    Priority::Background
+                } else {
+                    Priority::Interactive
+                };
+                let ready_at = now + Duration::from_millis(bits % 11);
+                let aged_at = (bits % 2 == 0).then_some(now + Duration::from_millis(5));
+                queue.waiting.insert(
+                    id,
+                    Waiting {
+                        caller: String::new(),
+                        limit: None,
+                        priority,
+                        ready_at,
+                        aged_at,
+                        phase: Phase::Dispatch,
+                    },
+                );
+                if bits % 7 == 0 {
+                    queue.waiting.remove(&id);
+                } else {
+                    expected.push((id, bits));
+                }
+            }
+            for ms in 0..40 {
+                let t = now + Duration::from_millis(ms);
+                let next = expected
+                    .iter()
+                    .filter(|(_, b)| b % 11 <= ms)
+                    .min_by_key(|(id, b)| (b % 3 == 0 && (b % 2 != 0 || ms < 5), *id))
+                    .map(|(id, _)| *id);
+                assert_eq!(queue.next(t), next);
+                if let Some(id) = next {
+                    queue.waiting.remove(&id);
+                    expected.retain(|(n, _)| *n != id);
+                }
+            }
+            assert!(queue.waiting.is_empty());
+        }
     }
 }

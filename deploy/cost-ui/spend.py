@@ -60,7 +60,15 @@ def amount(raw):
     return int(dollars) * UNIT + int(fraction.ljust(6, "0"))
 
 
-def save(expected, scope, name, period, soft, hard):
+def tokens(value):
+    if value == "":
+        return None
+    if not re.fullmatch(r"[0-9]{1,18}", value):
+        raise ValueError("Enter a nonnegative whole token count, up to 18 digits.")
+    return int(value)
+
+
+def save(expected, scope, name, period, soft, hard, token_soft=None, token_hard=None):
     if scope not in SCOPES or period not in PERIODS:
         raise ValueError("Invalid budget period or scope.")
     soft, hard = amount(soft), amount(hard)
@@ -71,10 +79,22 @@ def save(expected, scope, name, period, soft, hard):
         policies = read("limits.json")
         if revision(policies) != expected:
             raise ValueError("Another operator saved a change. Reload and try again.")
-        if soft is None and hard is None:
+        rule = dict(policies[scope].get(name, {}))
+        rule.update(period=period, soft=soft, hard=hard)
+        if hard is None:
+            rule.pop("reserve_micro_usd", None)
+        if token_soft is not None or token_hard is not None:
+            if scope != "app" and (token_soft or token_hard):
+                raise ValueError("Token caps require an application.")
+            if scope == "app":
+                low, high = tokens(token_soft or ""), tokens(token_hard or "")
+                if low is not None and high is not None and low > high:
+                    raise ValueError("The token warning must be at or below the token cap.")
+                rule.update(token_soft=low, token_hard=high)
+        if all(rule.get(k) is None for k in ("soft", "hard", "token_soft", "token_hard")):
             policies[scope].pop(name, None)
         else:
-            policies[scope][name] = dict(period=period, soft=soft, hard=hard)
+            policies[scope][name] = rule
         atomic("limits.json", policies)
 
 
@@ -89,6 +109,19 @@ def alerts(policies, state):
         for name, cap in sorted(policies[scope].items()):
             used = state["periods"][cap["period"]][scope].get(name, 0)
             for kind in ("hard", "soft"):
-                if cap[kind] is not None and used >= cap[kind]:
+                if cap.get(kind) is not None and used >= cap[kind]:
                     yield f"{scope.title()} {name} reached its {cap['period']} {kind} cap of ${label(cap[kind])}."
                     break
+            if scope == "app":
+                window = state["periods"][cap["period"]]
+                if cap.get("token_hard") is None and cap.get("token_soft") is None:
+                    continue
+                count = window.get("app_tokens", {}).get(name, 0)
+                for kind in ("hard", "soft"):
+                    limit = cap.get("token_" + kind)
+                    if limit is not None and count >= limit:
+                        yield f"App {name} reached its {cap['period']} {kind} token cap of {limit:,}."
+                        break
+                unknown = window.get("app_unknown", {}).get(name, 0)
+                if unknown:
+                    yield f"App {name} has {unknown:,} attempts with unknown usage this {cap['period']}."

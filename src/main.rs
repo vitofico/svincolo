@@ -5,17 +5,27 @@ mod managed;
 mod model;
 mod multipart;
 mod native_usage;
+mod offline;
+mod output;
 mod queue;
 mod rate;
 mod server;
 mod spend;
 mod state;
+mod telemetry;
 mod upstream;
 mod usage_log;
 
 use std::{env, path::PathBuf, process::ExitCode, time::Duration};
 
-const USAGE: &str = "Usage: svincolo serve [--config PATH] | svincolo health --url URL";
+const BUILD_REVISION: &str = match option_env!("SVINCOLO_REVISION") {
+    Some(revision) => revision,
+    None => "unknown",
+};
+
+const USAGE: &str = "Usage: svincolo serve [--config PATH] | svincolo health --url URL
+       svincolo check|matrix [--config PATH] [--json]
+       svincolo plan [--config PATH] [--caller NAME] [--no-retry] [--json] <chat.json";
 
 fn main() -> ExitCode {
     let result = match tokio::runtime::Runtime::new() {
@@ -44,8 +54,11 @@ async fn run() -> Result<(), (u8, String)> {
             Ok(())
         }
         [flag] if flag == "--version" => {
-            println!("svincolo {}", env!("CARGO_PKG_VERSION"));
+            println!("svincolo {} ({BUILD_REVISION})", env!("CARGO_PKG_VERSION"));
             Ok(())
+        }
+        [command, rest @ ..] if matches!(command.to_str(), Some("check" | "matrix" | "plan")) => {
+            offline::run(command.to_str().expect("checked command"), rest)
         }
         [command] if command == "serve" => {
             let path = env::var_os("SVINCOLO_CONFIG")

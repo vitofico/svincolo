@@ -3,7 +3,7 @@
 set -euo pipefail
 
 repo="repos/$GITHUB_REPOSITORY"
-image="ghcr.io/${GITHUB_REPOSITORY,,}"
+image="ghcr.io/$(printf %s "$GITHUB_REPOSITORY" | tr "[:upper:]" "[:lower:]")"
 tip=$(gh api "$repo/git/ref/heads/main" --jq .object.sha)
 if [[ "$tip" != "$GITHUB_SHA" ]]; then
     echo "A newer main commit is queued for verification."
@@ -34,9 +34,10 @@ if [[ "$state" != published ]]; then
             --name "svincolo-review-$arch" --dir "$dir"
         (cd "$dir" && sha256sum --check SHA256SUMS)
     done
-    digest=$(python3 scripts/prepare-release.py "$work/candidates" "$work")
+    digest=$(python3 scripts/prepare-release.py "$work/candidates" "$work" "$GITHUB_SHA" "$version")
+    python3 scripts/prepare-release.py --verify "$work/assets"
     cd "$work/assets"
-    sha256sum svincolo-linux-* > SHA256SUMS
+    sha256sum svincolo-linux-* svincolo-collector.tar.gz LICENSE ATTRIBUTION.json release.json RELEASE.md > SHA256SUMS
     cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
 
     # Reserve the version for this commit before writing a registry tag.
@@ -53,8 +54,12 @@ if [[ "$state" != published ]]; then
             --notes "Svincolo for Linux amd64 and arm64."
     fi
     gh release upload "$version" --repo "$GITHUB_REPOSITORY" --clobber ./*
+    {
+        cat RELEASE.md
+        printf '\nLinux amd64 and arm64. Container %s. Signed image index %s.\n' "$image:$version" "$image@$digest"
+    } > "$work/notes.md"
     gh release edit "$version" --repo "$GITHUB_REPOSITORY" --draft=false --latest \
-        --notes "Linux amd64 and arm64. Container: \`$image:$version\`. Signed image index: \`$image@$digest\`."
+        --notes-file "$work/notes.md"
 fi
 
 # Also completes a retry that previously published the release but failed here.

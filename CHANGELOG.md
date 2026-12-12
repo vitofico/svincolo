@@ -2,4 +2,40 @@
 
 ## Unreleased
 
-- The usage dashboard, standalone cost report, and alias editor use Egyptian Blue in System, Light, or Dark. Choose **Original** in Background for the cost dashboard’s purple gradient and the alias editor’s plain cards, or choose **Blue fork** for the printed blue route in the title and margins. Background and Appearance are saved separately and shared between live pages on the same origin.
+### Operator migration
+
+- Review `[[caller]]` grants before upgrading. An omitted `routes` now grants every configured route, including future additions. An explicit list keeps the previous restriction. For compatibility across older and newer versions use `routes = ["*"]` only when every route is intended.
+- Run `svincolo check --config PATH` and inspect the caller matrix before rollout. The systemd unit and the isolated canary now include startup and sizing guidance.
+- Review model discovery consumers for pagination support, in particular clients that reject `has_more`. Conflicting managed output-token limits are rejected locally.
+- Upgrade the collector and reporting tools **before** the router. Older collectors discard new fields and ignore raw Chat. Raw Chat usage now contributes to recorded spend. The new readers retain legacy events. Back up policies, prices, SQLite and retained logs before changing the ledger. Verify coverage and caps with a synthetic call before allowing paid workloads.
+- Releases include revision identity, signed checksum coverage of a release manifest, attributions, license, collector bundle and operator notes. The dashboard and alias editor support system, light and dark appearances plus the original and blue backgrounds.
+
+### Migration example
+
+For callers with unrestricted access, both forms below grant future routes.
+The first form requires this release. The second works with earlier routers
+too and avoids an implicit wildcard warning.
+
+```toml
+# Before a rollback
+[[caller]]
+name = "demo"
+key_file = "demo.key"
+```
+
+```toml
+# After making the grant explicit
+[[caller]]
+name = "demo"
+key_file = "demo.key"
+routes = ["*"]
+```
+
+### Rollback
+
+Restore the previous router release and compatible TOML with explicit caller grants.
+Keep the upgraded collector and new logs for reconciliation. Restore
+a database backup into a separate directory if an older collector cannot
+use the updated schema, and replay missing periods with compatible tools.
+Verify readiness, route pins, cap state and a synthetic request before
+restoring caller traffic.

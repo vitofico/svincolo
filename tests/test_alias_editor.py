@@ -11,6 +11,7 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location(
     "alias_editor", Path(__file__).resolve().parents[1] / "deploy/alias-ui/editor.py"
 )
+assert spec is not None and spec.loader is not None
 editor = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(editor)
 
@@ -94,6 +95,17 @@ base_url = "http://localhost:11434"
         data["openai.verified"] = base64.b64encode(editor.hashlib.sha256(key).hexdigest().encode())
         self.assertEqual(editor.provider_state(data, "openai", "openai.key"), "Active · verification pending")
 
+    def test_protected_alias_and_restricted_catalog_entries(self):
+        for config in (CONFIG + '\n[[contract]]\nroutes=["high"]\nsurface="chat"\n',
+                       CONFIG.replace('name = "quire"', 'name = "quire"\nsurface_grants={high=["chat"]}')):
+            self.assertIn("edit in configuration", editor.page(config, "1"))
+            with self.assertRaises(editor.Invalid):
+                editor.edit(config, "update", "high", "latest/haiku")
+        for config in (CONFIG + '\n[[upstream]]\nname="openai"\ndisabled=true\n',
+                       CONFIG.replace('name = "spunto"', 'name = "spunto"\nsurface_grants={sol=["chat"]}')):
+            with self.assertRaises(editor.Invalid):
+                editor.edit(config, "create", "notes", "sol")
+
     def test_create_retarget_and_delete(self):
         added = editor.edit(CONFIG, "create", "notes", "sol")
         config = tomllib.loads(added)
@@ -128,6 +140,172 @@ base_url = "http://localhost:11434"
         self.assertEqual(config["route"][-1]["validation_retries"], 1)
         self.assertEqual(config["route"][-1]["default_max_tokens"], 8192)
         self.assertEqual(config["caller"], tomllib.loads(CONFIG)["caller"])
+
+    def test_operator_selects_application_and_read_only_empty(self):
+        empty = CONFIG[:CONFIG.index("[[caller]]")] + CONFIG[CONFIG.index("[[route]]"):]
+        self.assertIn("Aliases are read-only", editor.page(empty, "1"))
+        with self.assertRaises(editor.Invalid):
+            editor.edit(empty, "create", "work", "sol")
+        other = CONFIG.replace("spunto", "notes")
+        self.assertIn("Aliases are read-only", editor.page(other, "1"))
+        with patch.dict(editor.os.environ, {"ALIAS_CALLER": "notes"}):
+            self.assertIn("Create an alias for notes", editor.page(other, "1"))
+            self.assertEqual(tomllib.loads(editor.edit(other, "create", "work", "sol"))["caller"][1]["routes"], ["high"])
+        single = other[:other.index("[[caller]]", other.index("[[caller]]") + 1)] + other[other.index("[[route]]"):]
+        self.assertIn("Create an alias for notes", editor.page(single, "1"))
+
+    def test_all_route_forms_preserved(self):
+        for routes in ('routes = ["*"]', ''):
+            config = CONFIG.replace('routes = ["high", "sol", "haiku"]', routes)
+            caller, targets, aliases = editor.route_index(tomllib.loads(config))
+            self.assertTrue(editor.allows_all(caller))
+            self.assertEqual(sorted(targets), ["haiku", "sol"])
+            self.assertIn("high", aliases)
+            added = editor.edit(config, "create", "new", "sol")
+            self.assertEqual(tomllib.loads(added)["caller"], tomllib.loads(config)["caller"])
+            self.assertEqual(tomllib.loads(editor.edit(added, "delete", "new", "")), tomllib.loads(config))
+
+    def test_preview_undo_and_conflict(self):
+        changed = editor.edit(CONFIG, "update", "high", "latest/haiku")
+        review = editor.preview(CONFIG, changed, {"name":"high", "action":"update", "model":"latest/haiku"}, "1")
+        for value in ("openai", "anthropic", "responses", "messages", "spunto", "quire", "Cancel"):
+            self.assertIn(value, review)
+        for before, after, name in [(CONFIG, changed, "high"),
+                                    (CONFIG, editor.edit(CONFIG, "create", "test", "sol"), "test"),
+                                    (editor.edit(CONFIG, "create", "test", "sol"), CONFIG, "test")]:
+            record = editor.rollback_record(before, "2", name)
+            with self.assertRaises(editor.Invalid):
+                editor.rollback(after, "3", name, record)
+            restored = editor.rollback(after, "2", name, record)
+            self.assertEqual(tomllib.loads(restored), tomllib.loads(before))
+        self.assertIn("Pinned · sol", editor.page(CONFIG, "1"))
+        self.assertIn("Follows haiku", editor.page(changed, "1"))
+        self.assertIn("Current destination unavailable", editor.page(CONFIG, "1", states={"openai": "Key required"}))
+        self.assertEqual(editor.edit(changed, "update", "high", "latest/haiku"), changed)
+
+    def test_revision_and_worker_feedback(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d) / "status"
+            with patch.dict(editor.os.environ, {"SVINCOLO_STATUS_FILE":str(data), "ALIAS_VERIFIER_ENABLED":"0"}):
+                self.assertIn("disabled", editor.worker_message())
+                self.assertIn("unavailable", editor.application_status(CONFIG))
+                for key, label in [("applied_config_sha256","applied"),("rejected_config_sha256","rejected")]:
+                    data.write_text(editor.json.dumps({key:editor.hashlib.sha256(CONFIG.encode()).hexdigest()}))
+                    self.assertIn(label, editor.application_status(CONFIG))
+                data.write_text('{"applied_config_sha256":"different"}')
+                self.assertIn("pending", editor.application_status(CONFIG))
+                data.write_text("1793491200")
+                with patch.dict(editor.os.environ, {"ALIAS_WORKER_STATUS_FILE":str(data),"ALIAS_VERIFIER_ENABLED":"1"}):
+                    self.assertIn("2026-11-01", editor.worker_message())
+
+    def test_handler_preview_confirmation_and_audit(self):
+        from unittest.mock import Mock
+        import io
+        obj = object.__new__(editor.Handler)
+        obj.send = Mock()
+        obj.undo = None
+        form = dict(name="high",action="update",model="latest/haiku",revision="1")
+        log = io.StringIO()
+        with patch.object(editor, "kubernetes", side_effect=[("1",CONFIG,{}),("1",CONFIG,{}),"2",("2",CONFIG,{})]) as writes, patch("sys.stdout", log):
+            obj.submit(form)
+            self.assertEqual(writes.call_count, 1)
+            self.assertIn("Confirm update",obj.send.call_args.args[1])
+            obj.submit(dict(form,confirm="yes"))
+            self.assertEqual(writes.call_count, 3)
+            self.assertEqual(obj.send.call_args.args[0],303)
+            obj.submit(dict(form,action="provider_key",name="openai",api_key="fixture-value"))
+            self.assertEqual(obj.send.call_args.args[0],409)
+            self.assertNotIn("fixture-value",obj.send.call_args.args[1])
+        self.assertNotIn("fixture-value",log.getvalue())
+        self.assertEqual([editor.json.loads(x)["outcome"] for x in log.getvalue().splitlines()], ["saved","conflict"])
+
+    def test_worker_staging_and_create_audit(self):
+        from unittest.mock import Mock
+        import io
+        config = CONFIG + """
+[[upstream]]
+name = "openai"
+base_url = "https://api.openai.com/v1"
+key_file = "openai.key"
+"""
+        obj = object.__new__(editor.Handler)
+        obj.send = Mock()
+        log = io.StringIO()
+        with patch.object(editor, "kubernetes", side_effect=[("1", config, {}), "2", ("2", config, {}), "3"]), \
+                patch.dict(editor.os.environ, {"ALIAS_VERIFIER_ENABLED": "1"}), patch("sys.stdout", log):
+            obj.submit(dict(action="create", name="notes", model="sol", revision="1", confirm="yes"))
+            obj.submit(dict(action="provider_key", name="openai", api_key="fixture-value", revision="2"))
+        self.assertEqual(obj.send.call_args.args[0], 303)
+        self.assertNotIn("fixture-value", log.getvalue())
+        entries = [editor.json.loads(x) for x in log.getvalue().splitlines()]
+        self.assertEqual([(e["operation"], e["outcome"]) for e in entries],
+                         [("create", "saved"), ("provider_key", "staged")])
+        data = {"openai.pending": base64.b64encode(b"fixture-value")}
+        self.assertIn("pending", editor.provider_state(data, "openai", "openai.key"))
+        data["openai.rejected"] = data.pop("openai.pending")
+        self.assertIn("rejected", editor.provider_state(data, "openai", "openai.key"))
+
+    def test_editor_mount_preflight(self):
+        import subprocess
+        import sys
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("alpha", "beta"):
+                account = Path(directory) / name
+                env = dict(editor.os.environ, ALIAS_NAMESPACE=name, ALIAS_ACCOUNT_DIR=str(account))
+                cmd = [sys.executable, "-B", str(editor.__file__)]
+                summary = editor.json.loads(subprocess.check_output([*cmd, "--check"], env=env))
+                self.assertEqual(summary["namespace"], name)
+                self.assertEqual(summary["account_dir"], str(account))
+                failed = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn(str(account / "ca.crt"), failed.stderr)
+
+    def test_app_token_and_comma_caps_round_trip(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        import io
+        import sys
+        import tempfile
+        with tempfile.TemporaryDirectory() as d, patch.dict(editor.os.environ, {"SVINCOLO_SPEND_DIR": d}):
+            module = SimpleNamespace(**runpy.run_path(str(Path(__file__).resolve().parents[1] / "deploy/cost-ui/spend.py")))
+            module.initialize()
+            module.atomic("usage.json", {"periods": {p: dict(app={}, provider={}) for p in module.PERIODS}})
+            obj = object.__new__(editor.Handler)
+            obj.send = Mock()
+            form = dict(action="budget", scope="app", name="spunto", period="week", soft="0,25", hard="3",
+                        token_soft="100", token_hard="200", revision=module.revision(module.read("limits.json")))
+            with patch.dict(sys.modules, {"spend": module}), patch.object(editor, "kubernetes", return_value=("1", CONFIG, {})), \
+                    patch("sys.stdout", io.StringIO()):
+                obj.submit(form)
+                self.assertIn("Confirm caps", obj.send.call_args.args[1])
+                self.assertEqual(module.read("limits.json")["app"], {})
+                obj.submit(dict(form, confirm="yes"))
+                self.assertEqual(obj.send.call_args.args[0], 303)
+                self.assertEqual(module.read("limits.json")["app"]["spunto"],
+                                 dict(period="week", soft=250000, hard=3000000, token_soft=100, token_hard=200))
+
+    def test_budget_periods_and_decimal_handling(self):
+        import sys
+        import tempfile
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as d:
+            module = SimpleNamespace(**runpy.run_path(str(Path(__file__).resolve().parents[1] / "deploy/cost-ui/spend.py")))
+            periods = {p:dict(app={"spunto":i*1000000}, provider={}, end=1793491200,
+                              app_tokens={"spunto":i*500}, app_unknown={}) for i,p in enumerate(module.PERIODS, 1)}
+            module.read = lambda name: {"periods":periods} if name=="usage.json" else {"app":{}, "provider":{}}
+            with patch.dict(sys.modules, {"spend":module}), patch.dict(editor.os.environ, {"SVINCOLO_SPEND_DIR":d}):
+                html = editor.page(CONFIG,"1",error="Fix the cap",draft={"action":"budget", "scope":"app", "name":"spunto", "period":"week","soft":"0,25"})
+                for value in ("Day · $1", "Week · $2", "Month · $3", 'value="week" selected','value="0,25"', 'role="alert"'):
+                    self.assertIn(value,html)
+                for value in ["1,000", "1.1234567", "1,000,000"]:
+                    with self.assertRaises(ValueError):
+                        editor.prepare_budget(dict(scope="app",name="spunto",period="day",soft=value,hard=""))
+                form=dict(scope="app",name="spunto",period="day",soft="0,25",hard="0")
+                self.assertTrue(editor.prepare_budget(form))
+                self.assertEqual(form["soft"],"0.25")
+                self.assertFalse(editor.prepare_budget(dict(form,soft="",hard="2.5")))
 
 
 if __name__ == "__main__":

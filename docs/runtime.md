@@ -1,0 +1,102 @@
+# Runtime settings
+
+Use `svincolo check --config svincolo.toml --json` before updating a running gateway.
+See [catalog and planning](catalog-and-planning.md) for effective grants, media
+policies and contracts. Keep settings in the existing TOML tables. The lines
+below illustrate individual fields, not complete tables.
+
+| Scope | Optional field | Behavior |
+|---|---|---|
+| server | `incremental_uploads = true` | Unknown-length bodies reserve space as frames arrive, rounded to the next power of two and capped at the request limit. The default reserves the full limit up front. Declared lengths still reserve up front. |
+| upstream | `request_timeout_ms = 300000` | Shared budget from request start through queueing, egress, reads and managed retries. Accepts 1 through 3600000. |
+| upstream | `max_concurrent_retries = 2` | At most two running calls per upstream may enter a managed repeat phase together. Zero refuses repeats. Omission uses only the regular concurrency gate. |
+| upstream | `background_aging_ms = 5000` | Promote waiting background tasks to interactive priority after this interval. Omission retains strict priority. Requires a queue and sufficient caller wait time to take effect. |
+| upstream or caller | `requests_per_minute = 60` and `burst = 3` | Start with three credits and refill at one per second. Without burst, capacity matches the configured rate. |
+
+The optional request header `x-svincolo-timeout-ms` can shorten the route budget.
+It also limits the total lifetime of a streaming response. Without that header,
+a successful upstream SSE or NDJSON stream keeps its 120-second idle timeout.
+An upload has its own 30-second input limit. A shorter route timeout can expire
+before the model is known. Backpressure from a downstream reader can delay when
+a body timeout is observed.
+
+Keep `x-svincolo-no-retry: true` for operations that must not repeat. A local
+refusal before sending releases pending rate credit. After an attempt starts,
+transport failure or cancellation can leave provider billing uncertain.
+Do not replay automatically. For a managed repeat, the attempt count and
+attempt usage retain earlier calls. A retry limit refusal is a 429 and does
+not erase earlier attempts.
+
+Queue ordering considers upload phase, priority, running calls per caller
+and the original ticket. Aging improves eligibility at the next selection.
+It cannot guarantee service while a slot or rate credit is unavailable.
+The byte budget covers retained payloads and managed workspace. Transport
+frames, allocation overhead, observer memory and transient copies also use
+memory. With incremental uploads a later frame can be refused, even after
+the prefix has been queued. No upstream request starts before final validation.
+
+## Optional spending controls
+
+A standalone installation needs a fresh [usage ledger](cost-report.md) and
+`SVINCOLO_SPEND_DIR` to enforce limits. The following limits.json fragment
+illustrates a one-dollar daily hard limit, a ten-cent estimate per attempt
+and a separate application token ceiling.
+
+```json
+{"app":{"example":{"period":"day","hard":1000000,"reserve_micro_usd":100000,"token_hard":50000}},"provider":{}}
+```
+
+Choose the estimate from a conservative maximum request size and output limit.
+The estimate is a policy input. The gateway does not predict actual charges.
+It considers the estimate only with a hard monetary cap, for both application
+and provider scopes. Each admitted attempt adds its estimate. An observed
+total at the cap blocks new work. Hard caps require a snapshot no older than
+120 seconds covering the active period. A missing required count fails closed.
+Reported token totals can omit unmeasured usage.
+
+A process-local table holds at most 32768 outstanding request IDs. Priced IDs
+retire the estimate against the collector's actual aggregate. An unreconciled
+entry expires ten minutes after completion when next checked. A restart loses
+pending estimates and fresh rate buckets can refill immediately. Separate
+replicas cannot share these reservations. During recovery, keep new work
+paused until the collector catches up and review any unknown charges. Allow
+for pricing gaps, log rotation, crash loss, delayed events and requests that
+exceed the selected estimate. These controls do not guarantee a provider bill.
+
+## Optional operational files and logs
+
+Set these environment variables at process start. Output directories must
+exist and support creating and renaming files. Use different paths per writer.
+Keep the router's configuration and spend mounts read-only.
+
+| Variable | Output |
+|---|---|
+| `SVINCOLO_STATUS_FILE` | JSON with last attempt and success epoch seconds, process generation, applied and rejected TOML SHA-256 values and rejection reason. Mount the same file read-only for the editor. |
+| `SVINCOLO_METRICS_FILE` | Prometheus text about once per second. Prefer a local temporary filesystem. Gauges cover active and queued requests, buffered bytes and observation memory. Counters track attempts, unknown usage, rejections, response outcomes, log pressure and first-byte timing. |
+| `SVINCOLO_BUFFER_LOGS=1` | Dedicated stdout writer, bounded to 1024 records plus the active write. Default logging is synchronous. |
+
+The generation starts again at process startup. A digest identifies TOML
+content and does not attest to credential freshness. A status file can outlive
+its writer. Check process health and timestamps. Rejected reloads preserve
+the prior configuration. A signal or the next poll retries rejected inputs.
+
+With buffered logging the gateway reserves a usage record before allowing
+dispatch. On saturation, new calls receive 503 `accounting_backpressure`.
+Diagnostics can be dropped as headroom shrinks. Watch `svincolo_log_dropped_total`,
+`svincolo_log_refused_total` and `svincolo_log_write_errors_total`.
+Stop accepting traffic if a sink fails. The shutdown grace bounds normal
+flushing. A failed pipe, forced stop or process crash may still lose records.
+No persistent spool is created.
+
+For a 429, match `admission_refused` to the request ID. The constraint separates
+active slots, queue slots, queued bytes, request bytes and managed work bytes.
+`destination` describes the response head. `response_end` describes the
+observed body lifecycle, including protocol errors, read errors, a local-only
+cut or an incomplete drop. Completion means transport completion with no
+observed failure. It does not certify a valid answer or delivery to the user.
+The shutdown event distinguishes normal drain, second signal and grace expiry.
+Set the supervisor's grace above drain delay plus router grace.
+
+Upgrade the usage collector before the router. If the router must roll back,
+keep the v2-aware collector running so that replay can still classify newer
+events. Do not reset the ledger to clear a conflict.

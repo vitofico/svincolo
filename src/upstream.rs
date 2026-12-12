@@ -20,7 +20,7 @@ use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_ERROR_BYTES: usize = 1024 * 1024;
 const REDACTED: &[u8] = b"[redacted]";
@@ -58,7 +58,7 @@ impl Failure {
         }
     }
 
-    fn timeout(reached: &'static str) -> Self {
+    pub(crate) fn timeout(reached: &'static str) -> Self {
         Self {
             status: StatusCode::GATEWAY_TIMEOUT,
             code: "upstream_timeout",
@@ -156,6 +156,10 @@ pub struct OutboundBody {
 pub struct Target<'a> {
     pub spend_dir: Option<&'a std::path::Path>,
     pub caller: &'a str,
+    pub ledger: &'a crate::spend::Ledger,
+    pub request_id: &'a str,
+    pub deadline: Instant,
+    pub stream_deadline: Option<Instant>,
     pub client: &'a Client,
     pub upstream: &'a Upstream,
     pub headers: &'a HeaderMap,
@@ -176,6 +180,10 @@ pub async fn forward(
         upstream,
         headers,
         query,
+        deadline,
+        stream_deadline: total_stream_deadline,
+        ledger,
+        request_id,
     } = *target;
     let mut url = upstream.endpoint(surface);
     url.set_query(query);
@@ -211,12 +219,37 @@ pub async fn forward(
         request_headers.insert(name.clone(), value.clone());
     }
 
-    admission.admit().await?;
-    if let Some(dir) = spend_dir {
-        crate::spend::check(dir, caller, &upstream.provider).await?;
+    if Instant::now() >= deadline {
+        return Err(Failure::timeout("false"));
     }
+    timeout_at(deadline, admission.admit(upstream.max_concurrent_retries))
+        .await
+        .map_err(|_| Failure::timeout("false"))??;
+    if Instant::now() >= deadline {
+        return Err(Failure::timeout("false"));
+    }
+    if let Some(dir) = spend_dir {
+        let marker = admission.slots.liability.get_or_insert_default();
+        timeout_at(
+            deadline,
+            ledger.check(
+                dir,
+                caller,
+                &upstream.provider,
+                request_id,
+                marker,
+                deadline,
+            ),
+        )
+        .await
+        .map_err(|_| Failure::timeout("false"))??;
+    }
+    if Instant::now() >= deadline {
+        return Err(Failure::timeout("false"));
+    }
+    admission.rate.commit();
+    crate::telemetry::attempt();
     *attempts += 1;
-    let deadline = Instant::now() + REQUEST_TIMEOUT;
     let mut upstream_response = timeout_at(
         deadline,
         client
@@ -253,8 +286,13 @@ pub async fn forward(
     let finder = secret.filter(|secret| !secret.is_empty()).map(Finder::new);
     let mut response_headers = relay_headers(upstream_response.headers(), finder.as_ref());
     let body = if status.is_success() {
-        let stream_deadline = (!is_streaming(upstream_response.headers())).then_some(deadline);
-        streaming_body(upstream_response, stream_deadline)
+        let streaming = is_streaming(upstream_response.headers());
+        let stream_deadline = if streaming {
+            total_stream_deadline
+        } else {
+            Some(deadline)
+        };
+        streaming_body(upstream_response, stream_deadline, streaming)
     } else {
         let (body, changed) = error_body(&mut upstream_response, finder.as_ref(), deadline).await?;
         if changed {
@@ -328,10 +366,15 @@ fn is_streaming(headers: &HeaderMap) -> bool {
         })
 }
 
-fn streaming_body(response: reqwest::Response, deadline: Option<Instant>) -> Body {
+fn streaming_body(response: reqwest::Response, deadline: Option<Instant>, streaming: bool) -> Body {
     Body::from_stream(stream::unfold(Some(response), move |response| async move {
         let mut response = response?;
-        let next_deadline = deadline.unwrap_or_else(|| Instant::now() + STREAM_IDLE_TIMEOUT);
+        let idle = Instant::now() + STREAM_IDLE_TIMEOUT;
+        let next_deadline = match deadline {
+            Some(d) if streaming => d.min(idle),
+            Some(d) => d,
+            None => idle,
+        };
         match next_chunk(&mut response, next_deadline).await {
             Ok(Some(chunk)) => Some((Ok(chunk), Some(response))),
             Ok(None) => None,

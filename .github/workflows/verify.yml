@@ -24,6 +24,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - run: rustup show active-toolchain
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
@@ -33,8 +34,7 @@ jobs:
         continue-on-error: true
         run: >-
           uv run --no-project --python 3.12 --with ty==1.3.0
-          ty check --output-format github
-          --config 'environment.extra-paths=["deploy/cost-ui"]' scripts deploy tests
+          python scripts/check-python.py HEAD^1
       - run: python3 -B -m unittest discover -s tests -p "test_*.py"
 
   dependencies:
@@ -98,6 +98,7 @@ jobs:
           archive="$evidence/svincolo-$ARCH.oci.tar"
           build() {
             docker buildx build --builder svincolo-ci --platform "$platform" \
+              --build-arg "SVINCOLO_REVISION=$GITHUB_SHA" \
               --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
               --label "org.opencontainers.image.revision=$GITHUB_SHA" \
               --tag "$tag" "$@" .
@@ -106,8 +107,10 @@ jobs:
             --sbom=generator=docker/buildkit-syft-scanner@sha256:873a7458c3c8ac8e32c7b796c10e1600b07b963d2aa000a72a2d97aaaa2d6315 \
             --output "type=oci,dest=$archive"
           python3 scripts/check-oci.py "$archive" "$ARCH" "$GITHUB_SHA" "$evidence" | tee "$evidence/oci-check.txt"
+          "$evidence/svincolo" --version | grep -F "$GITHUB_SHA"
           build --provenance=false --sbom=false --load
           sh scripts/check-image.sh "$tag" "$platform" "$GITHUB_SHA" "$evidence/svincolo"
+          SVINCOLO_TEST_IMAGE="$tag" python3 -B tests/test_deployment_examples.py DeploymentExamples.test_first_container
       - name: Check release transport and performance budgets
         run: |
           set -euo pipefail
@@ -122,7 +125,9 @@ jobs:
           evidence="$RUNNER_TEMP/review"
           SVINCOLO_TEST_BIN="$evidence/svincolo" cargo test --locked --test tls_transport \
             tls_release_capacity -- --ignored --exact --nocapture | tee "$evidence/tls-stress.log"
-          (cd "$evidence" && sha256sum tls-stress.log >> SHA256SUMS)
+          target="$(rustc --print host-tuple | sed 's/-gnu$/-musl/')"
+          cargo metadata --format-version 1 --locked --filter-platform "$target" > "$evidence/metadata.json"
+          (cd "$evidence" && sha256sum tls-stress.log metadata.json >> SHA256SUMS)
       - name: Store candidate for review
         if: github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

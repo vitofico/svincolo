@@ -1,0 +1,451 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Svincolo gateway",
+    "version": "1.0.0",
+    "description": "Gateway routing contract only. Configure the origin as server URL. Authentication is optional only for an installation with no configured callers. Raw provider fields, events and error bodies remain provider-owned."
+  },
+  "security": [{"bearer": []}, {"callerKey": []}, {}],
+  "paths": {
+    "/healthz": {
+      "get": {
+        "operationId": "healthz",
+        "security": [],
+        "responses": {"200": {"description": "Healthy"}, "default": {"$ref": "#/components/responses/GatewayError"}}
+      }
+    },
+    "/readyz": {
+      "get": {
+        "operationId": "readyz",
+        "security": [],
+        "responses": {"200": {"description": "Ready"}, "default": {"$ref": "#/components/responses/GatewayError"}}
+      }
+    },
+    "/v1/models": {
+      "get": {
+        "operationId": "listOpenAIModels",
+        "responses": {
+          "200": {"$ref": "#/components/responses/Catalog"},
+          "default": {"$ref": "#/components/responses/GatewayError"}
+        },
+        "parameters": [
+          {"$ref": "#/components/parameters/require-locality"},
+          {"$ref": "#/components/parameters/limit"},
+          {"$ref": "#/components/parameters/before_id"},
+          {"$ref": "#/components/parameters/after_id"}
+        ]
+      }
+    },
+    "/v1/models/{id}": {
+      "get": {
+        "operationId": "getOpenAIModel",
+        "responses": {"200": {"$ref": "#/components/responses/Model"}, "default": {"$ref": "#/components/responses/GatewayError"}},
+        "parameters": [{"$ref": "#/components/parameters/require-locality"}, {"$ref": "#/components/parameters/id"}]
+      }
+    },
+    "/anthropic/v1/models": {
+      "get": {
+        "operationId": "listAnthropicModels",
+        "responses": {
+          "200": {"$ref": "#/components/responses/Catalog"},
+          "default": {"$ref": "#/components/responses/GatewayError"}
+        },
+        "parameters": [
+          {"$ref": "#/components/parameters/require-locality"},
+          {"$ref": "#/components/parameters/limit"},
+          {"$ref": "#/components/parameters/before_id"},
+          {"$ref": "#/components/parameters/after_id"}
+        ]
+      }
+    },
+    "/anthropic/v1/models/{id}": {
+      "get": {
+        "operationId": "getAnthropicModel",
+        "responses": {"200": {"$ref": "#/components/responses/Model"}, "default": {"$ref": "#/components/responses/GatewayError"}},
+        "parameters": [{"$ref": "#/components/parameters/require-locality"}, {"$ref": "#/components/parameters/id"}]
+      }
+    },
+    "/v1/chat/completions": {
+      "post": {
+        "operationId": "chatCompletions",
+        "responses": {"200": {"$ref": "#/components/responses/Upstream"}, "default": {"$ref": "#/components/responses/Error"}},
+        "parameters": [
+          {"$ref": "#/components/parameters/require-locality"},
+          {"$ref": "#/components/parameters/expect-route-revision"},
+          {"$ref": "#/components/parameters/max-wait-ms"},
+          {"$ref": "#/components/parameters/timeout-ms"},
+          {"$ref": "#/components/parameters/priority"},
+          {"$ref": "#/components/parameters/no-retry"}
+        ],
+        "requestBody": {"$ref": "#/components/requestBodies/json"},
+        "externalDocs": {
+          "description": "Provider request and response syntax",
+          "url": "https://developers.openai.com/api/reference/overview/"
+        }
+      }
+    },
+    "/v1/responses": {
+      "post": {
+        "operationId": "responses",
+        "responses": {"200": {"$ref": "#/components/responses/Upstream"}, "default": {"$ref": "#/components/responses/Error"}},
+        "parameters": [
+          {"$ref": "#/components/parameters/require-locality"},
+          {"$ref": "#/components/parameters/expect-route-revision"},
+          {"$ref": "#/components/parameters/max-wait-ms"},
+          {"$ref": "#/components/parameters/timeout-ms"},
+          {"$ref": "#/components/parameters/priority"}
+        ],
+        "requestBody": {"$ref": "#/components/requestBodies/json"},
+        "externalDocs": {
+          "description": "Provider request and response syntax",
+          "url": "https://developers.openai.com/api/reference/overview/"
+        }
+      }
+    },
+    "/v1/images/generations": {
+      "post": {
+        "operationId": "generateImages",
+        "responses": {"200": {"$ref": "#/components/responses/Upstream"}, "default": {"$ref": "#/components/responses/Error"}},
+        "parameters": [
+          {"$ref": "#/components/parameters/require-locality"},
+          {"$ref": "#/components/parameters/expect-route-revision"},
+          {"$ref": "#/components/parameters/max-wait-ms"},
+          {"$ref": "#/components/parameters/timeout-ms"},
+          {"$ref": "#/components/parameters/priority"}
+        ],
+        "requestBody": {"$ref": "#/components/requestBodies/json"},
+        "externalDocs": {
+          "description": "Provider request and response syntax",
+          "url": "https://developers.openai.com/api/reference/overview/"
+        }
+      }
+    },
+    "/v1/audio/transcriptions": {
+      "post": {
+        "operationId": "transcribeAudio",
+        "responses": {"200": {"$ref": "#/components/responses/Upstream"}, "default": {"$ref": "#/components/responses/Error"}},
+        "parameters": [
+          {"$ref": "#/components/parameters/require-locality"},
+          {"$ref": "#/components/parameters/expect-route-revision"},
+          {"$ref": "#/components/parameters/max-wait-ms"},
+          {"$ref": "#/components/parameters/timeout-ms"},
+          {"$ref": "#/components/parameters/priority"}
+        ],
+        "requestBody": {"$ref": "#/components/requestBodies/multipart"},
+        "externalDocs": {
+          "description": "Provider request and response syntax",
+          "url": "https://developers.openai.com/api/reference/overview/"
+        }
+      }
+    },
+    "/v1/embeddings": {
+      "post": {
+        "operationId": "embeddings",
+        "responses": {"200": {"$ref": "#/components/responses/Upstream"}, "default": {"$ref": "#/components/responses/Error"}},
+        "parameters": [
+          {"$ref": "#/components/parameters/require-locality"},
+          {"$ref": "#/components/parameters/expect-route-revision"},
+          {"$ref": "#/components/parameters/max-wait-ms"},
+          {"$ref": "#/components/parameters/timeout-ms"},
+          {"$ref": "#/components/parameters/priority"}
+        ],
+        "requestBody": {"$ref": "#/components/requestBodies/json"},
+        "externalDocs": {
+          "description": "Provider request and response syntax",
+          "url": "https://developers.openai.com/api/reference/overview/"
+        }
+      }
+    },
+    "/v1/messages": {
+      "post": {
+        "operationId": "messages",
+        "responses": {"200": {"$ref": "#/components/responses/Upstream"}, "default": {"$ref": "#/components/responses/Error"}},
+        "parameters": [
+          {"$ref": "#/components/parameters/require-locality"},
+          {"$ref": "#/components/parameters/expect-route-revision"},
+          {"$ref": "#/components/parameters/max-wait-ms"},
+          {"$ref": "#/components/parameters/timeout-ms"},
+          {"$ref": "#/components/parameters/priority"},
+          {"$ref": "#/components/parameters/version"}
+        ],
+        "requestBody": {"$ref": "#/components/requestBodies/json"},
+        "externalDocs": {
+          "description": "Provider request and response syntax",
+          "url": "https://platform.claude.com/docs/en/api/messages/create"
+        }
+      }
+    },
+    "/anthropic/v1/messages": {
+      "post": {
+        "operationId": "anthropicMessages",
+        "responses": {"200": {"$ref": "#/components/responses/Upstream"}, "default": {"$ref": "#/components/responses/Error"}},
+        "parameters": [
+          {"$ref": "#/components/parameters/require-locality"},
+          {"$ref": "#/components/parameters/expect-route-revision"},
+          {"$ref": "#/components/parameters/max-wait-ms"},
+          {"$ref": "#/components/parameters/timeout-ms"},
+          {"$ref": "#/components/parameters/priority"},
+          {"$ref": "#/components/parameters/version"}
+        ],
+        "requestBody": {"$ref": "#/components/requestBodies/json"},
+        "externalDocs": {
+          "description": "Provider request and response syntax",
+          "url": "https://platform.claude.com/docs/en/api/messages/create"
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {"type": "http", "scheme": "bearer"},
+      "callerKey": {"type": "apiKey", "in": "header", "name": "x-api-key"}
+    },
+    "schemas": {
+      "GatewayError": {
+        "type": "object",
+        "required": ["type", "error", "request_id"],
+        "properties": {
+          "type": {"type": "string", "const": "error"},
+          "request_id": {"type": "string"},
+          "error": {
+            "type": "object",
+            "required": ["type", "code", "message"],
+            "properties": {
+              "type": {"type": "string"},
+              "code": {"type": "string"},
+              "message": {"type": "string"},
+              "param": {"type": ["string", "null"]}
+            }
+          }
+        }
+      },
+      "ProviderRequest": {
+        "type": "object",
+        "required": ["model"],
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "Exact configured route ID. Other properties use the selected provider API."
+          }
+        }
+      },
+      "Audio": {
+        "type": "object",
+        "required": ["model", "file"],
+        "properties": {"model": {"type": "string"}, "file": {"type": "string", "format": "binary"}}
+      },
+      "Model": {
+        "type": "object",
+        "required": ["id", "provider", "upstream_model", "locality", "surfaces", "route_revision"],
+        "properties": {
+          "id": {"type": "string"},
+          "provider": {"type": "string"},
+          "upstream_model": {"type": "string"},
+          "locality": {"type": "string", "enum": ["local", "cloud"]},
+          "surfaces": {"type": "object", "additionalProperties": {"type": "string", "enum": ["managed", "raw"]}},
+          "route_revision": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+          "capability_revision": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+          "embedding": {
+            "type": "object",
+            "required": ["dimensions", "metric", "space_id"],
+            "properties": {
+              "dimensions": {"type": "integer", "minimum": 1},
+              "metric": {"type": "string", "enum": ["cosine", "dot_product", "euclidean"]},
+              "space_id": {"type": "string"}
+            }
+          },
+          "capabilities": {
+            "type": "object",
+            "additionalProperties": {"type": "object", "additionalProperties": {"type": ["boolean", "null"]}}
+          }
+        }
+      },
+      "Catalog": {
+        "type": "object",
+        "required": ["data", "object", "svincolo"],
+        "properties": {
+          "object": {"type": "string", "const": "list"},
+          "data": {"type": "array", "items": {"$ref": "#/components/schemas/Model"}},
+          "has_more": {"type": "boolean"},
+          "first_id": {"type": ["string", "null"]},
+          "last_id": {"type": ["string", "null"]},
+          "svincolo": {
+            "type": "object",
+            "required": ["api_version", "revision", "partial", "local_only"],
+            "properties": {
+              "api_version": {"type": "integer", "const": 1},
+              "revision": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+              "partial": {"type": "boolean"},
+              "local_only": {"type": "boolean"},
+              "next_after_id": {"type": "string"},
+              "previous_before_id": {"type": "string"},
+              "version": {"type": "string"},
+              "build_revision": {"type": "string"},
+              "pagination_version": {"type": "integer", "const": 1}
+            }
+          }
+        }
+      }
+    },
+    "headers": {
+      "x-svincolo-origin": {"schema": {"type": "string", "enum": ["router", "upstream"]}},
+      "x-svincolo-provider-reached": {"schema": {"type": "string", "enum": ["true", "false", "unknown"]}},
+      "x-svincolo-request-id": {"schema": {"type": "string"}},
+      "x-svincolo-version": {"schema": {"type": "string"}},
+      "x-svincolo-build": {"schema": {"type": "string"}},
+      "x-svincolo-route": {"schema": {"type": "string"}},
+      "x-svincolo-requested-route": {"schema": {"type": "string"}},
+      "x-svincolo-upstream-model": {"schema": {"type": "string"}},
+      "x-svincolo-provider": {"schema": {"type": "string"}},
+      "x-svincolo-route-revision": {"schema": {"type": "string", "pattern": "^[a-f0-9]{64}$"}},
+      "x-svincolo-locality": {"schema": {"type": "string"}},
+      "x-svincolo-attempts": {"schema": {"type": "integer", "minimum": 0}},
+      "x-svincolo-structured-mode": {"schema": {"type": "string"}},
+      "x-svincolo-dropped-params": {"schema": {"type": "string"}},
+      "x-svincolo-revision": {"schema": {"type": "string", "pattern": "^[a-f0-9]{64}$"}},
+      "Retry-After": {"schema": {"type": "string"}},
+      "Allow": {"schema": {"type": "string"}}
+    },
+    "parameters": {
+      "require-locality": {
+        "name": "x-svincolo-require-locality",
+        "in": "header",
+        "required": false,
+        "schema": {"type": "string", "enum": ["local"]}
+      },
+      "expect-route-revision": {
+        "name": "x-svincolo-expect-route-revision",
+        "in": "header",
+        "required": false,
+        "schema": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      },
+      "no-retry": {"name": "x-svincolo-no-retry", "in": "header", "required": false, "schema": {"type": "boolean"}},
+      "max-wait-ms": {
+        "name": "x-svincolo-max-wait-ms",
+        "in": "header",
+        "required": false,
+        "schema": {"type": "integer", "minimum": 0}
+      },
+      "timeout-ms": {
+        "name": "x-svincolo-timeout-ms",
+        "in": "header",
+        "required": false,
+        "schema": {"type": "integer", "minimum": 1, "maximum": 3600000}
+      },
+      "priority": {
+        "name": "x-svincolo-priority",
+        "in": "header",
+        "required": false,
+        "schema": {"type": "string", "enum": ["background", "interactive"]}
+      },
+      "id": {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}},
+      "version": {
+        "name": "anthropic-version",
+        "in": "header",
+        "required": false,
+        "schema": {"type": "string", "format": "date"}
+      },
+      "limit": {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "schema": {"type": "integer", "minimum": 1, "maximum": 128}
+      },
+      "after_id": {"name": "after_id", "in": "query", "required": false, "schema": {"type": "string"}},
+      "before_id": {"name": "before_id", "in": "query", "required": false, "schema": {"type": "string"}}
+    },
+    "requestBodies": {
+      "json": {
+        "required": true,
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProviderRequest"}}}
+      },
+      "multipart": {"required": true, "content": {"multipart/form-data": {"schema": {"$ref": "#/components/schemas/Audio"}}}}
+    },
+    "responses": {
+      "Upstream": {
+        "description": "Provider-owned response. Raw routes preserve the provider payload. Managed Chat returns one validated OpenAI-style choice.",
+        "headers": {
+          "x-svincolo-origin": {"$ref": "#/components/headers/x-svincolo-origin"},
+          "x-svincolo-provider-reached": {"$ref": "#/components/headers/x-svincolo-provider-reached"},
+          "x-svincolo-request-id": {"$ref": "#/components/headers/x-svincolo-request-id"},
+          "x-svincolo-version": {"$ref": "#/components/headers/x-svincolo-version"},
+          "x-svincolo-build": {"$ref": "#/components/headers/x-svincolo-build"},
+          "x-svincolo-route": {"$ref": "#/components/headers/x-svincolo-route"},
+          "x-svincolo-requested-route": {"$ref": "#/components/headers/x-svincolo-requested-route"},
+          "x-svincolo-upstream-model": {"$ref": "#/components/headers/x-svincolo-upstream-model"},
+          "x-svincolo-provider": {"$ref": "#/components/headers/x-svincolo-provider"},
+          "x-svincolo-route-revision": {"$ref": "#/components/headers/x-svincolo-route-revision"},
+          "x-svincolo-locality": {"$ref": "#/components/headers/x-svincolo-locality"},
+          "x-svincolo-attempts": {"$ref": "#/components/headers/x-svincolo-attempts"},
+          "x-svincolo-structured-mode": {"$ref": "#/components/headers/x-svincolo-structured-mode"},
+          "x-svincolo-dropped-params": {"$ref": "#/components/headers/x-svincolo-dropped-params"}
+        },
+        "content": {"*/*": {"schema": {}}}
+      },
+      "Error": {
+        "description": "Router errors use GatewayError. Upstream errors can be provider-native. Check x-svincolo-origin, provider-reached and attempts before retrying.",
+        "headers": {
+          "x-svincolo-origin": {"$ref": "#/components/headers/x-svincolo-origin"},
+          "x-svincolo-provider-reached": {"$ref": "#/components/headers/x-svincolo-provider-reached"},
+          "x-svincolo-request-id": {"$ref": "#/components/headers/x-svincolo-request-id"},
+          "x-svincolo-version": {"$ref": "#/components/headers/x-svincolo-version"},
+          "x-svincolo-build": {"$ref": "#/components/headers/x-svincolo-build"},
+          "x-svincolo-route": {"$ref": "#/components/headers/x-svincolo-route"},
+          "x-svincolo-requested-route": {"$ref": "#/components/headers/x-svincolo-requested-route"},
+          "x-svincolo-upstream-model": {"$ref": "#/components/headers/x-svincolo-upstream-model"},
+          "x-svincolo-provider": {"$ref": "#/components/headers/x-svincolo-provider"},
+          "x-svincolo-route-revision": {"$ref": "#/components/headers/x-svincolo-route-revision"},
+          "x-svincolo-locality": {"$ref": "#/components/headers/x-svincolo-locality"},
+          "x-svincolo-attempts": {"$ref": "#/components/headers/x-svincolo-attempts"},
+          "x-svincolo-structured-mode": {"$ref": "#/components/headers/x-svincolo-structured-mode"},
+          "x-svincolo-dropped-params": {"$ref": "#/components/headers/x-svincolo-dropped-params"},
+          "x-svincolo-revision": {"$ref": "#/components/headers/x-svincolo-revision"},
+          "Retry-After": {"$ref": "#/components/headers/Retry-After"},
+          "Allow": {"$ref": "#/components/headers/Allow"}
+        },
+        "content": {
+          "application/json": {
+            "schema": {"anyOf": [{"$ref": "#/components/schemas/GatewayError"}, {"description": "Provider-native error"}]}
+          }
+        }
+      },
+      "GatewayError": {
+        "description": "Router-local error.",
+        "headers": {
+          "x-svincolo-origin": {"$ref": "#/components/headers/x-svincolo-origin"},
+          "x-svincolo-provider-reached": {"$ref": "#/components/headers/x-svincolo-provider-reached"},
+          "x-svincolo-request-id": {"$ref": "#/components/headers/x-svincolo-request-id"},
+          "x-svincolo-version": {"$ref": "#/components/headers/x-svincolo-version"},
+          "x-svincolo-build": {"$ref": "#/components/headers/x-svincolo-build"},
+          "Retry-After": {"$ref": "#/components/headers/Retry-After"},
+          "Allow": {"$ref": "#/components/headers/Allow"}
+        },
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GatewayError"}}}
+      },
+      "Model": {
+        "description": "Visible model matching the exact ID.",
+        "headers": {
+          "x-svincolo-origin": {"$ref": "#/components/headers/x-svincolo-origin"},
+          "x-svincolo-provider-reached": {"$ref": "#/components/headers/x-svincolo-provider-reached"},
+          "x-svincolo-request-id": {"$ref": "#/components/headers/x-svincolo-request-id"},
+          "x-svincolo-version": {"$ref": "#/components/headers/x-svincolo-version"},
+          "x-svincolo-build": {"$ref": "#/components/headers/x-svincolo-build"},
+          "x-svincolo-revision": {"$ref": "#/components/headers/x-svincolo-revision"}
+        },
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Model"}}}
+      },
+      "Catalog": {
+        "description": "Visible page filtered by caller, locality and API. Send at most one cursor.",
+        "headers": {
+          "x-svincolo-origin": {"$ref": "#/components/headers/x-svincolo-origin"},
+          "x-svincolo-provider-reached": {"$ref": "#/components/headers/x-svincolo-provider-reached"},
+          "x-svincolo-request-id": {"$ref": "#/components/headers/x-svincolo-request-id"},
+          "x-svincolo-version": {"$ref": "#/components/headers/x-svincolo-version"},
+          "x-svincolo-build": {"$ref": "#/components/headers/x-svincolo-build"},
+          "x-svincolo-revision": {"$ref": "#/components/headers/x-svincolo-revision"}
+        },
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Catalog"}}}
+      }
+    }
+  }
+}

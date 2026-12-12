@@ -11,7 +11,7 @@ credentials stay in Svincolo.
 
 For example, you can offer a writing app local chat under `low` and cloud chat
 under `high`, while a search app gets only a local `embeddings` route. Names
-like `low`, `middle`, and `high` are yours to define. Each pins one upstream
+like `low`, `medium`, and `high` are yours to define. Each pins one upstream
 and model ID. If an app switches tiers through a single API, give those routes
 the same API surface. [Configure model tiers and discovery](docs/configuration.md#model-tiers-and-discovery).
 
@@ -27,6 +27,12 @@ the same API surface. [Configure model tiers and discovery](docs/configuration.m
 - **Per-app cost reporting.** Attribute usage to each caller and upstream model,
   track estimated provider charges, and export a monthly breakdown from the
   [operator dashboard](#operator-cost-dashboard).
+
+Start with the [local example](#try-it-locally), the
+[container walkthrough](docs/operations.md#first-container-on-one-host) or
+the [four-app mock](docs/configuration.md#four-applications-with-a-synthetic-upstream).
+See the [installation profiles](docs/operations.md), [offline checks](docs/catalog-and-planning.md),
+[runtime settings](docs/runtime.md) and [client tools](docs/tools.md).
 
 ## Releases
 
@@ -53,6 +59,16 @@ cosign verify-blob --bundle SHA256SUMS.sigstore.json \
 sha256sum --check --ignore-missing SHA256SUMS
 install -Dm755 svincolo-linux-amd64 ~/.local/bin/svincolo
 ```
+
+Use `svincolo --version` to identify a release build by its source revision.
+`release.json` maps the CalVer tag to the commit, toolchain, locked build,
+image index, platform manifests, binaries, SPDX inventory and provenance.
+The signed checksums also cover `LICENSE`, `ATTRIBUTION.json`, `RELEASE.md`
+and `svincolo-collector.tar.gz`. The attribution inventory includes the
+available license, copyright and source fields. Review any `NOASSERTION`
+entries before redistribution. With the full asset set downloaded and
+authenticated, run `python3 scripts/prepare-release.py --verify ASSET_DIRECTORY`
+from a matching source checkout to cross-check the manifest offline.
 
 ## Try it locally
 
@@ -106,7 +122,7 @@ from your local model.
 | Anthropic Messages | `http://127.0.0.1:8080/anthropic` | `GET /anthropic/v1/models` |
 
 Give each application a `[[caller]]` entry with its own `key_file` and a list
-of permitted `routes`. The token goes in `Authorization: Bearer` or
+of permitted `routes`. Omitting `routes` grants every configured route, including future additions. The token goes in `Authorization: Bearer` or
 `x-api-key`. Keep upstream credentials in the upstream's `key_file` or
 `key_env`. The catalog reads configured routes and filters by caller, API
 surface, visibility, and locality.
@@ -125,11 +141,11 @@ and cost. The coverage figures show attempts with missing usage or prices.
 
 ![Sample dashboard showing estimated monthly spend, cost by API, and apps ranked by spend.](docs/assets/cost-dashboard.jpg)
 
-Estimates use dated provider rates for managed Chat Completions, native
+Estimates use dated provider rates for managed and raw Chat Completions, native
 Anthropic Messages and OpenAI Responses, embeddings, audio transcriptions,
-and token-billed image generation.
+and observed image generation.
 Transcription charges can use audio duration or tokens, depending on the
-model. Raw Chat Completions are outside reporting coverage.
+model. An interrupted or unmeasured answer can leave an unknown charge.
 
 To generate a standalone dashboard from router logs and your price table:
 
@@ -138,9 +154,7 @@ python3 scripts/cost-report.py --html --month 2026-11 --prices prices.json route
 ```
 
 Open `cost-report.html` in a browser. For a live view, the optional Kubernetes
-collector updates the current UTC month every 30 seconds. The Theficos
-deployment is available on its LAN at [svincolo.theficos.local](http://svincolo.theficos.local/)
-on devices with that hostname mapping. See the [operator guide](docs/cost-report.md)
+collector updates the current UTC month every 30 seconds. See the [operator guide](docs/cost-report.md)
 for the price table format, usage coverage, and collector setup.
 
 ## Operate and contribute

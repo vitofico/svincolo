@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Collect API usage from router pods and serve the monthly report locally."""
 
+import argparse
+import base64
+import hashlib
 import json
 import importlib.util
 import io
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from threading import BoundedSemaphore
 import os
 import sqlite3
@@ -16,7 +19,6 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
-from html import escape
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,11 +28,18 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 
+# Also support loading this script as a library from the source checkout.
+if __name__ != "__main__" and str(Path(__file__).parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).parent))
+import spend
+
 SA = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 DATA = Path("/data")
 REPORT = DATA / "index.html"
 PRICE_TABLE = Path("/config/prices.json")
-RENDERER = Path("/app/cost-report.py")
+RENDERER = Path(__file__).with_name("cost-report.py")
+if not RENDERER.exists():
+    RENDERER = Path(__file__).resolve().parents[2] / "scripts" / "cost-report.py"
 POLL_SECONDS = 30
 OVERLAP = timedelta(minutes=2)
 STALE_AFTER = timedelta(seconds=90)
@@ -101,6 +110,18 @@ def connect(path):
             event TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS usage_timestamp ON usage(timestamp_s);
+        CREATE TABLE IF NOT EXISTS issues (
+            digest TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            start_s INTEGER NOT NULL,
+            end_s INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS history_epoch (generation INTEGER NOT NULL);
+        INSERT INTO history_epoch SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM history_epoch);
+        CREATE TRIGGER IF NOT EXISTS invalidate_after_delete AFTER DELETE ON usage
+            BEGIN UPDATE history_epoch SET generation = generation + 1; END;
+        CREATE TRIGGER IF NOT EXISTS invalidate_after_update AFTER UPDATE ON usage
+            BEGIN UPDATE history_epoch SET generation = generation + 1; END;
         CREATE TABLE IF NOT EXISTS streams (
             uid TEXT NOT NULL,
             generation INTEGER NOT NULL,
@@ -112,64 +133,79 @@ def connect(path):
     return db
 
 
-def usage_event(body):
+def _normalized(body):
     if not any(marker in body for marker in EVENT_MARKERS):
         return None
     try:
         source = json.loads(body)
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError) as error:
+        raise ValueError("invalid JSON usage record") from error
+    return load_renderer(RENDERER).decode_event(source)
+
+
+def usage_event(body):
+    """Compatibility adapter for deployments filtering historical logs."""
+    try:
+        return _normalized(body)
+    except ValueError:
         return None
-    if not isinstance(source, dict) or source.get("event") not in EVENTS:
-        return None
-    event = {"event": source["event"]}
-    if event["event"] == "native_usage":
-        surface = source.get("surface")
-        if surface not in ("messages", "responses", "embeddings", "transcriptions", "images"):
-            return None
-        event["surface"] = surface
-    for name in IDENTIFIERS:
-        value = source.get(name)
-        if not isinstance(value, str) or not value or len(value) > 1024:
-            return None
-        event[name] = value
-    for name in COUNTS:
-        value = source.get(name)
-        if type(value) is not int or value < 0:
-            return None
-        event[name] = value
-    if (event["timestamp_s"] > 253402300799
-            or event["known_attempts"] > event["attempts"]
-            or (not event["known_attempts"] and any(event[name] for name in COUNTS[3:]))):
-        return None
-    audio_fields = ("audio_input_tokens", "audio_duration_ms", "uploaded_audio_duration_ms")
-    for name in audio_fields:
-        if name in source:
-            value = source[name]
-            if type(value) is not int or value < 0:
-                return None
-            event[name] = value
-    audio_input, duration, uploaded = [event.get(name) for name in audio_fields]
-    if event.get("surface") == "transcriptions" and event["known_attempts"]:
-        if (all(value is None for value in (audio_input, duration, uploaded))
-                or (duration is not None and (audio_input is not None or uploaded is not None))
-                or (audio_input is None and any(event[name] for name in COUNTS[3:]))):
-            return None
-    elif any(name in event for name in audio_fields):
-        return None
-    image_fields = ("image_input_tokens", "image_output_tokens")
-    for name in image_fields:
-        if name in source:
-            value = source[name]
-            if type(value) is not int or value < 0:
-                return None
-            event[name] = value
-    present = [name in event for name in image_fields]
-    if event.get("surface") == "images" and event["known_attempts"]:
-        if not all(present):
-            return None
-    elif any(present):
-        return None
-    return event
+
+
+def note_issue(db, kind, start, end, key):
+    # A digest makes overlapping polls idempotent without keeping raw rejected data.
+    digest = hashlib.sha256(key).hexdigest()
+    db.execute("INSERT OR IGNORE INTO issues VALUES (?, ?, ?, ?)",
+               (digest, kind, start, end))
+
+
+def ingest(db, body, logged):
+    try:
+        event = _normalized(body)
+    except ValueError as exc:
+        # The decoder only raises fixed reason strings, never field values.
+        stamp = int(logged.timestamp())
+        note_issue(db, "invalid usage · " + str(exc), stamp, stamp + 1, b"invalid:" + body)
+        return "invalid"
+    if event is None:
+        return "ignored"
+    canonical = json.dumps(event, sort_keys=True, separators=(",", ":"))
+    inserted = db.execute("INSERT OR IGNORE INTO usage VALUES (?, ?, ?)",
+                          (event["request_id"], event["timestamp_s"], canonical))
+    if inserted.rowcount:
+        return "accepted"
+    previous, = db.execute("SELECT event FROM usage WHERE request_id = ?",
+                           (event["request_id"],)).fetchone()
+    if previous == canonical:
+        return "duplicate"
+    original = load_renderer(RENDERER).decode_event(json.loads(previous))
+    if event == original:
+        return "duplicate"
+    # A previous collector could see a v2 log during a rolling upgrade and
+    # retain only its v1 fields. Enrich that projection once, only when every
+    # previously stored measurement and identity field is an exact match.
+    if ("schema_version" not in original and event.get("schema_version") == 2
+            and all(event.get(k) == v for k, v in original.items())):
+        db.execute("UPDATE usage SET event = ? WHERE request_id = ?", (canonical, event["request_id"]))
+        return "enriched"
+    stamps = (event["timestamp_s"], original["timestamp_s"])
+    note_issue(db, "conflicting usage", min(stamps), max(stamps) + 1, b"conflict:" + canonical.encode())
+    return "conflict"
+
+
+def coverage(db, start, end):
+    return dict(db.execute("""
+        SELECT kind, COUNT(*) FROM issues WHERE start_s < ? AND end_s > ? GROUP BY kind
+    """, (int(end.timestamp()), int(start.timestamp()))))
+
+
+def incomplete(problems):
+    return any(kind != "previous log unavailable" for kind in problems)
+
+
+def warnings(problems):
+    return [f"Historical coverage uncertain · {n} earlier container logs unavailable."
+            if k == "previous log unavailable" else f"Incomplete usage · {k} ({n})."
+            for k, n in sorted(problems.items())]
 
 
 def collect_stream(db, api, name, uid, generation, previous):
@@ -188,6 +224,9 @@ def collect_stream(db, api, name, uid, generation, previous):
         # as after a node reboot: nothing is left to read, now or later.
         if not (previous and error.code == 400):
             raise
+        # No cursor means no verified starting point for the missing generation.
+        note_issue(db, "previous log unavailable", int(latest.timestamp()) if latest else 0,
+                   int(datetime.now(UTC).timestamp()) + 1, f"gap:{uid}:{generation}".encode())
         response = io.BytesIO()
     with db, response:
         for line in response:
@@ -202,11 +241,7 @@ def collect_stream(db, api, name, uid, generation, previous):
                 continue
             if latest is None or logged > latest:
                 latest = logged
-            event = usage_event(body)
-            if event is not None:
-                db.execute("INSERT OR IGNORE INTO usage VALUES (?, ?, ?)", (
-                    event["request_id"], event["timestamp_s"], json.dumps(event),
-                ))
+            ingest(db, body, logged)
         db.execute("""
             INSERT INTO streams VALUES (?, ?, ?, ?)
             ON CONFLICT(uid, generation) DO UPDATE SET
@@ -270,20 +305,134 @@ def render(db, now):
             temporary.unlink(missing_ok=True)
 
 
-def publish_usage(db, now, pricing):
-    import spend
-    rates = pricing.read_prices(PRICE_TABLE)
+def daily_totals(pricing, rates, lines):
+    # Input comes from a SQLite table with a unique request_id constraint.
+    days = {}
+    for body, in lines:
+        event = pricing.decode_event(json.loads(body))
+        day = event["timestamp_s"] // 86400
+        key = (event["caller"], event["provider"], event["upstream_model"], event.get("surface", "managed_chat"))
+        groups = days.setdefault(day, {})
+        if key not in groups:
+            groups[key] = pricing.Totals()
+        groups[key].add(pricing.price_event(event, rates))
+    return days
+
+
+class LiveUsage:
+    """One cache per collector. New rows can arrive late for any open UTC day."""
+
+    def __init__(self):
+        self.days = {}
+        self.signature = None
+        self.last_row = 0
+
+    def refresh(self, db, pricing, rates, now):
+        windows = spend.windows(now)
+        start = min(int(left.timestamp()) for left, _ in windows.values())
+        end = int(windows["day"][1].timestamp())
+        epoch, = db.execute("SELECT generation FROM history_epoch").fetchone()
+        # Midnight or a reprice invalidates the cache, including historical tiers.
+        signature = (start, end, epoch, rates)
+        full = signature != self.signature
+        high_water, = db.execute("SELECT COALESCE(MAX(rowid), 0) FROM usage").fetchone()
+        if full:
+            lines = db.execute("SELECT event FROM usage WHERE timestamp_s >= ? AND timestamp_s < ? AND rowid <= ?",
+                               (start, end, high_water))
+        elif high_water != self.last_row:
+            lines = db.execute("SELECT event FROM usage WHERE rowid > ? AND rowid <= ? AND timestamp_s >= ? AND timestamp_s < ?",
+                               (self.last_row, high_water, start, end))
+        else:
+            return False
+        delta = daily_totals(pricing, rates, lines)
+        if full:
+            self.days = delta
+        else:
+            for day, added in delta.items():
+                target = self.days.setdefault(day, {})
+                for key, row in added.items():
+                    if key not in target:
+                        target[key] = row
+                    else:
+                        target[key].add(row)
+        self.signature = signature
+        self.last_row = high_water
+        return full or bool(delta)
+
+    def groups(self, pricing, start, end):
+        result = {}
+        for day, entries in self.days.items():
+            if int(start.timestamp()) <= day * 86400 < int(end.timestamp()):
+                for key, row in entries.items():
+                    if key not in result:
+                        result[key] = pricing.Totals()
+                    result[key].add(row)
+        return result
+
+
+def recent_priced(db, pricing, rates, now):
+    # Every hard-cap dispatch reads usage.json. Skip loading and publishing
+    # recent IDs unless at least one policy actually uses reservations.
+    try:
+        limits = spend.read("limits.json")
+        if not any((cap.get("reserve_micro_usd") or 0) > 0
+                   for scope in spend.SCOPES for cap in limits[scope].values()):
+            return []
+    except FileNotFoundError:
+        return []
+    except (KeyError, AttributeError, TypeError) as error:
+        raise ValueError("invalid spend policy") from error
+    ids = []
+    end = int(now.timestamp())
+    for line, in db.execute("""SELECT event FROM usage
+                              WHERE timestamp_s >= ? AND timestamp_s <= ?
+                              ORDER BY timestamp_s DESC, rowid DESC LIMIT 2048""", (end - 600, end)):
+        event = pricing.decode_event(json.loads(line))
+        row = pricing.price_event(event, rates)
+        if row.known_attempts and not row.unpriced_attempts and not row.unknown_usage_attempts:
+            ids.append(event["request_id"])
+    return ids
+
+
+def publish_usage(db, now, pricing, *, cache=None, prices=None, recorded_at=None):
+    if prices is None:
+        prices = pricing.read_prices(PRICE_TABLE)
+    cache = cache or LiveUsage()
+    changed = cache.refresh(db, pricing, prices, now)
     periods = {}
     for period, (start, end) in spend.windows(now).items():
-        groups, _, _ = pricing.summarize([events_between(db, start, end)], None, rates)
+        groups = cache.groups(pricing, start, end)
         totals = {"provider": {}, "app": {}}
+        token_counts = {}
+        unknown = {}
         for (caller, provider, _, _surface), row in groups.items():
             for scope, name in [("app", caller), ("provider", provider)]:
                 totals[scope][name] = totals[scope].get(name, 0) + row.known_cost_usd
+            units = sum(getattr(row, k) for k in (*pricing.TOKEN_FIELDS, *pricing.IMAGE_FIELDS, "audio_input_tokens"))
+            token_counts[caller] = token_counts.get(caller, 0) + units
+            unknown[caller] = unknown.get(caller, 0) + row.unknown_usage_attempts
         periods[period] = {scope: {name: int(value * spend.UNIT) for name, value in amounts.items()}
                            for scope, amounts in totals.items()}
-        periods[period].update(start=int(start.timestamp()), end=int(end.timestamp()))
-    spend.atomic("usage.json", dict(recorded_at=int(now.timestamp()), periods=periods))
+        periods[period].update(start=int(start.timestamp()), end=int(end.timestamp()),
+                               app_tokens=token_counts, app_unknown=unknown)
+    spend.atomic("usage.json", dict(recorded_at=int(now.timestamp()) if recorded_at is None else recorded_at,
+                                     periods=periods, priced_request_ids=recent_priced(db, pricing, prices, now)))
+    return changed
+
+
+def render_cache(cache, pricing, now):
+    # Render once from the same aggregates as the ledger. The dashboard thread
+    # never prints responses to stdout, and all collector diagnostics use stderr.
+    start, end = spend.windows(now)["month"]
+    with tempfile.NamedTemporaryFile(dir=REPORT.parent, mode="w", encoding="utf-8", delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            with redirect_stdout(output):
+                pricing.write_html(now.strftime("%Y-%m"), cache.groups(pricing, start, end), 0)
+            output.flush()
+            os.replace(temporary, REPORT)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 RANGE_SLOTS = BoundedSemaphore(2)
@@ -293,6 +442,7 @@ RANGE_SLOTS = BoundedSemaphore(2)
 class Refresh:
     rendered: datetime = None
     complete: bool = False
+    notices: tuple = ()
 
 
 class Dashboard(ThreadingHTTPServer):
@@ -343,6 +493,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         first = now.replace(day=1).date()
         last = now.date()
+        notices = list(refresh.notices)
         if params:
             try:
                 if set(params) != {"start", "end"} or any(len(v) != 1 for v in params.values()):
@@ -363,11 +514,13 @@ class Handler(BaseHTTPRequestHandler):
                     render_to(reader, start, end, ["--dates", first.isoformat(), last.isoformat()], output)
                     output.seek(0)
                     page = output.read().decode()
+                    notices = warnings(coverage(reader, start, end))
             except (OSError, sqlite3.Error, subprocess.SubprocessError):
                 self.send_error(503, "Report generation unavailable")
                 return
             finally:
                 RANGE_SLOTS.release()
+        message = ""
         if page is None:
             try:
                 page = load_renderer(RENDERER).unavailable_html()
@@ -391,24 +544,21 @@ class Handler(BaseHTTPRequestHandler):
                     f"Collection is stale or incomplete. Snapshot refreshed {clock} "
                     f"({age_seconds:,} seconds ago)."
                 )
-            period_class = "period" if status == 200 else "period stale"
-            page = page.replace("<main>", f'<main><p class="{period_class}">{message}</p>', 1)
-            selector = (f'<form class="report-dates" method="get"><label>From <input type="date" name="start" value="{first}" required></label> '
-                        f'<label>Through <input type="date" name="end" value="{last}" required></label> '
-                        '<button>Show period</button></form>')
-            page = page.replace("</header>", "</header>" + selector, 1)
         if os.environ.get("SVINCOLO_SPEND_DIR"):
-            import spend
             try:
-                alerts = list(spend.alerts(spend.read("limits.json"), spend.read("usage.json")))
+                notices.extend(spend.alerts(spend.read("limits.json"), spend.read("usage.json")))
             except (ValueError, OSError, KeyError):
-                alerts = ["Current budget status unavailable."]
-            if alerts:
-                page = page.replace("<main>", "<main><aside>" + " ".join(escape(a) for a in alerts) + "</aside>", 1)
-        editor = os.environ.get("ALIAS_EDITOR_URL")
-        if editor:
-            link = f'<a href="{escape(editor, quote=True)}">Aliases &amp; caps</a>'
-            page = page.replace("</nav>", link + "</nav>", 1) if "</nav>" in page else page.replace("<main>", "<main>" + link, 1)
+                notices.append("Current budget status unavailable.")
+        hashes = APPEARANCE_HASHES
+        try:
+            renderer = load_renderer(RENDERER)
+            digest = base64.b64encode(hashlib.sha256(renderer.REPORT_SCRIPT.encode()).digest()).decode()
+            hashes = (digest, *hashes)
+            page = renderer.render_live(page, first if message else None, last if message else None,
+                                        message, status != 200, notices, os.environ.get("ALIAS_EDITOR_URL"),
+                                        refreshed_at=refresh.rendered)
+        except (OSError, ImportError, AttributeError):
+            status = 503
         body = page.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -417,7 +567,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy",
                          "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; "
-                         "script-src " + " ".join(f"'sha256-{digest}'" for digest in APPEARANCE_HASHES))
+                         "script-src " + " ".join(f"'sha256-{digest}'" for digest in hashes))
         self.end_headers()
         if self.command == "GET":
             self.wfile.write(body)
@@ -433,7 +583,84 @@ def error_kind(error):
     return type(error).__name__
 
 
+def retention(db, now, days, apply):
+    if days < 1:
+        raise ValueError("retain-days must be positive")
+    first = min(left for left, _ in spend.windows(now).values())
+    cutoff = min(now - timedelta(days=days), first)
+    limit = int(cutoff.timestamp())
+    result = dict(before=cutoff.isoformat(), applied=apply)
+    with db:
+        for table, field in (("usage", "timestamp_s"), ("issues", "end_s")):
+            statement = f"FROM {table} WHERE {field} < ?"
+            result[table], = db.execute("SELECT COUNT(*) " + statement, (limit,)).fetchone()
+            if apply:
+                db.execute("DELETE " + statement, (limit,))
+    return result
+
+
+def import_logs(db, paths, now):
+    counts = {}
+    with db:
+        for path in paths:
+            with path.open("rb") as stream:
+                for line in stream:
+                    status = ingest(db, line, now)
+                    counts[status] = counts.get(status, 0) + 1
+    return counts
+
+
+def standalone():
+    parser = argparse.ArgumentParser(description="Maintain an offline Svincolo ledger")
+    commands = parser.add_subparsers(dest="command", required=True)
+    ingest_parser = commands.add_parser("import-jsonl", help="ingest local router JSONL files")
+    ingest_parser.add_argument("--data-dir", type=Path, required=True)
+    ingest_parser.add_argument("--spend-dir", type=Path, required=True)
+    ingest_parser.add_argument("--prices", type=Path, required=True)
+    ingest_parser.add_argument("logs", nargs="+", type=Path)
+    prune = commands.add_parser("prune", help="preview retention or apply it explicitly")
+    prune.add_argument("--data-dir", type=Path, required=True)
+    prune.add_argument("--retain-days", type=int, required=True)
+    prune.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+    now = datetime.now(UTC)
+    database = args.data_dir / "usage.sqlite3"
+    try:
+        if args.command == "prune":
+            if not database.exists():
+                raise ValueError("usage database does not exist")
+            with closing(connect(database)) as db:
+                print(json.dumps(retention(db, now, args.retain_days, args.apply)))
+            return
+        args.data_dir.mkdir(parents=True, exist_ok=True)
+        spend.DIR = args.spend_dir
+        spend.initialize()
+        pricing = load_renderer(RENDERER)
+        rates = pricing.read_prices(args.prices)
+        with closing(connect(database)) as db:
+            stats = import_logs(db, args.logs, now)
+            problems = open_issues(db, now)
+            # Rereading old files must never make historical activity look current.
+            recorded_at, = db.execute("SELECT COALESCE(MAX(timestamp_s), 0) FROM usage").fetchone()
+            complete = not incomplete(problems)
+            if complete:
+                publish_usage(db, now, pricing, prices=rates, recorded_at=recorded_at)
+            print(json.dumps(dict(records=stats, recorded_at=recorded_at, published=complete, issues=problems)))
+            if not complete:
+                parser.exit(1)
+    except (OSError, sqlite3.Error, OverflowError, ValueError) as error:
+        parser.exit(2, f"cost-ui: {error_kind(error)}\n")
+
+
+def open_issues(db, now):
+    first = min(left for left, _ in spend.windows(now).values())
+    return coverage(db, first, now + timedelta(seconds=1))
+
+
 def main():
+    if len(sys.argv) > 1:
+        standalone()
+        return
     namespace = os.environ.get("POD_NAMESPACE") or (SA / "namespace").read_text().strip()
     api = Kubernetes(
         namespace,
@@ -445,24 +672,32 @@ def main():
     if REPORT.is_file():
         dashboard.refresh = Refresh(datetime.fromtimestamp(REPORT.stat().st_mtime, UTC))
     Thread(target=dashboard.serve_forever, daemon=True).start()
-    pricing = None
-    if os.environ.get("SVINCOLO_SPEND_DIR"):
-        import spend
+    budgeting = bool(os.environ.get("SVINCOLO_SPEND_DIR"))
+    if budgeting:
         spend.initialize()
-        pricing = load_renderer(RENDERER)
+    pricing = load_renderer(RENDERER)
+    cache = LiveUsage()
     last_log = None
     while True:
         begin = time.monotonic()
         try:
             errors = collect(db, api)
             now = datetime.now(UTC)
-            if pricing and not errors:
-                publish_usage(db, now, pricing)
-            render(db, now)
-            dashboard.refresh = Refresh(datetime.now(UTC), not errors)
+            problems = open_issues(db, now)
+            if incomplete(problems):
+                errors.append("invalid or conflicting usage")
+            rates = pricing.read_prices(PRICE_TABLE)
+            if budgeting and not errors:
+                changed = publish_usage(db, now, pricing, cache=cache, prices=rates)
+            else:
+                changed = cache.refresh(db, pricing, rates, now)
+            if changed or not REPORT.is_file():
+                render_cache(cache, pricing, now)
+            dashboard.refresh = Refresh(datetime.now(UTC), not errors, tuple(warnings(problems)))
             state = "incomplete (" + ", ".join(errors) + ")" if errors else "ready"
         except (OSError, HTTPException, KeyError, ValueError,
                 sqlite3.Error, subprocess.SubprocessError) as error:
+            cache = LiveUsage()  # A failed render must retry even when no new events arrive.
             dashboard.refresh = Refresh(dashboard.refresh.rendered)
             state = f"unavailable ({error_kind(error)})"
         if last_log != state:

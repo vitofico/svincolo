@@ -1,0 +1,12 @@
+{
+  "mock": {
+    "writing-v1": {
+      "2026-01-01": {
+        "input_tokens": "1",
+        "cache_read_input_tokens": "0.5",
+        "cache_creation_input_tokens": "1.25",
+        "output_tokens": "2"
+      }
+    }
+  }
+}
