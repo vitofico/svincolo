@@ -139,7 +139,7 @@ class DeploymentExamples(unittest.TestCase):
         groups, _, _ = report["summarize"]([[json.dumps(event) for event in samples]], None, {})
         self.assertEqual(sum(row.requests for row in groups.values()), len(samples))
 
-    def start_gateway(self):
+    def start_gateway(self, config=CONFIG):
         Stream.release.clear()
         Stream.finished.clear()
         tmp = tempfile.TemporaryDirectory()
@@ -151,7 +151,7 @@ class DeploymentExamples(unittest.TestCase):
         threading.Thread(target=mock.serve_forever, kwargs={"poll_interval": .025}, daemon=True).start()
         (self.folder / "canary.key").write_text("sample-only\n")
         settings = self.folder / "svincolo.toml"
-        settings.write_text(CONFIG.replace("0.0.0.0:8080", "127.0.0.1:0")
+        settings.write_text(config.replace("0.0.0.0:8080", "127.0.0.1:0")
                             .replace("ollama.svincolo.svc.cluster.local:11434", f"127.0.0.1:{mock.server_port}")
                             .replace("max_concurrent = 4", "max_concurrent = 1"))
         process = subprocess.Popen([str(BINARY), "serve", "--config", str(settings)], env={},
@@ -190,7 +190,8 @@ class DeploymentExamples(unittest.TestCase):
 
     @unittest.skipUnless(BINARY.is_file() and shutil.which("nginx"), "Local nginx and gateway required")
     def test_nginx_stream_abort(self):
-        self.start_gateway()
+        # Only the canary drain test needs the deployment shutdown delay.
+        self.start_gateway(CONFIG.replace("drain_delay_s = 5", "drain_delay_s = 0"))
         port = local_port()
         template = (ROOT / "deploy/nginx/svincolo.conf").read_text()
         server = template.replace("127.0.0.1:8080", f"127.0.0.1:{self.port}").replace(
