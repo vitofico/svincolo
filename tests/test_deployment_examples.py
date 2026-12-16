@@ -73,7 +73,7 @@ class DeploymentExamples(unittest.TestCase):
         example = (ROOT / "docs/operations.md").read_text().split("<<'TOML'\n", 1)[1].split("\nTOML\n", 1)[0]
         fixture = runpy.run_path(str(ROOT / "scripts/mock-clients.py"))
         with tempfile.TemporaryDirectory() as tmp, fixture["Mock"](0) as mock:
-            worker = threading.Thread(target=mock.serve_forever, daemon=True)
+            worker = threading.Thread(target=mock.serve_forever, kwargs={"poll_interval": .025}, daemon=True)
             worker.start()
             self.addCleanup(mock.shutdown)
             port = local_port()
@@ -148,7 +148,7 @@ class DeploymentExamples(unittest.TestCase):
         mock = ThreadingHTTPServer(("127.0.0.1", 0), Stream)
         self.addCleanup(mock.server_close)
         self.addCleanup(mock.shutdown)
-        threading.Thread(target=mock.serve_forever, daemon=True).start()
+        threading.Thread(target=mock.serve_forever, kwargs={"poll_interval": .025}, daemon=True).start()
         (self.folder / "canary.key").write_text("sample-only\n")
         settings = self.folder / "svincolo.toml"
         settings.write_text(CONFIG.replace("0.0.0.0:8080", "127.0.0.1:0")

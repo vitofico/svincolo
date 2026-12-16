@@ -31,6 +31,20 @@ the same message in the same file stays in the baseline. Each additional
 occurrence gets a location and the job summary shows the delta. Type
 diagnostics remain advisory while the existing backlog is triaged.
 
+## Measuring CI changes
+
+Run Verify Svincolo on a feature branch with `gh workflow run verify.yml --ref <branch>`.
+Use a second commit on the same branch to measure dependency reuse. Check
+that BuildKit reports a cache hit for the dependency build and that the
+gateway prints the new revision. Rerunning the same SHA can reuse the whole
+image and overstate the improvement.
+
+Compare elapsed time from workflow creation to completion. The Rust and
+Python suites share a compiled gateway and run concurrently. Both native
+image builds and the dependency checks also run in parallel. On main,
+publishing waits for all checks, including TLS capacity on both architectures.
+Report main and pull request times separately and exclude scheduled audits.
+
 ## Adding one provider or surface
 
 1. Reuse an existing dialect where possible. For a compatible server start

@@ -266,7 +266,10 @@ class RuntimePolicy(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=20) as pool:
                 results = [pool.submit(call, data=self.structured()) for _ in range(20)]
                 try:
-                    wait_for(lambda: sum(f.done() for f in results) >= 18)
+                    # The 18 refusals can arrive before both admitted retries
+                    # reach the mock. Observe both events before opening the gate.
+                    wait_for(lambda: calls.count("repeat") >= 2 and sum(f.done() for f in results) >= 18)
+                    self.assertEqual(sum(f.done() for f in results), 18)
                     self.assertEqual(calls.count("repeat"), 2)
                     self.assertEqual(calls.count("initial"), 20)
                 finally:
