@@ -15,6 +15,11 @@ concurrency:
   group: verify-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Keep debug assertions and overflow checks, skip debug symbols for test builds.
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   rust:
     if: github.event_name != 'schedule'
@@ -26,16 +31,26 @@ jobs:
           persist-credentials: false
           fetch-depth: 2
       - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo test --locked --no-run
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
       - name: Type check Python tools and tests (advisory)
         continue-on-error: true
         run: >-
           uv run --no-project --python 3.12 --with ty==1.3.0
           python scripts/check-python.py HEAD^1
-      - run: python3 -B -m unittest discover -s tests -p "test_*.py"
+      - name: Run Rust and Python suites against the compiled gateway
+        run: |
+          set -euo pipefail
+          test -x target/debug/svincolo
+          cargo test --locked &
+          rust_pid=$!
+          status=0
+          python3 -B -m unittest discover -s tests -p "test_*.py" || status=$?
+          wait "$rust_pid" || status=$?
+          exit "$status"
 
   dependencies:
     runs-on: ubuntu-24.04
@@ -69,7 +84,6 @@ jobs:
 
   images:
     if: github.event_name != 'schedule'
-    needs: [rust, dependencies]
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -86,29 +100,46 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build and verify the OCI archive and scratch image
+      - name: Prepare native builder
         run: |
           set -euo pipefail
           evidence="$RUNNER_TEMP/review"
           mkdir -p "$evidence"
           docker buildx create --name svincolo-ci --driver docker-container \
             --driver-opt image=moby/buildkit@sha256:b059f8d7226d0b326bc871af489a5dddf65e36af4d20d14251b072974d9ee87c
-          tag="svincolo:review-${GITHUB_SHA:0:12}-$ARCH"
-          platform="linux/$ARCH"
+          echo "TAG=svincolo:review-${GITHUB_SHA:0:12}-$ARCH" >> "$GITHUB_ENV"
+      - name: Build attested OCI archive
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          context: .
+          builder: svincolo-ci
+          platforms: linux/${{ matrix.arch }}
+          tags: ${{ env.TAG }}
+          build-args: SVINCOLO_REVISION=${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          provenance: mode=min,version=v1
+          sbom: generator=docker/buildkit-syft-scanner@sha256:873a7458c3c8ac8e32c7b796c10e1600b07b963d2aa000a72a2d97aaaa2d6315
+          outputs: type=oci,dest=${{ runner.temp }}/review/svincolo-${{ matrix.arch }}.oci.tar
+          cache-from: type=gha,scope=svincolo-${{ matrix.arch }}
+          cache-to: type=gha,scope=svincolo-${{ matrix.arch }},mode=max,ignore-error=true
+      - name: Verify the OCI archive and scratch image
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/review"
           archive="$evidence/svincolo-$ARCH.oci.tar"
-          build() {
-            docker buildx build --builder svincolo-ci --platform "$platform" \
-              --build-arg "SVINCOLO_REVISION=$GITHUB_SHA" \
-              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-              --tag "$tag" "$@" .
-          }
-          build --provenance=mode=min,version=v1 \
-            --sbom=generator=docker/buildkit-syft-scanner@sha256:873a7458c3c8ac8e32c7b796c10e1600b07b963d2aa000a72a2d97aaaa2d6315 \
-            --output "type=oci,dest=$archive"
+          platform="linux/$ARCH"
+          tag="$TAG"
           python3 scripts/check-oci.py "$archive" "$ARCH" "$GITHUB_SHA" "$evidence" | tee "$evidence/oci-check.txt"
           "$evidence/svincolo" --version | grep -F "$GITHUB_SHA"
-          build --provenance=false --sbom=false --load
+          docker buildx build --builder svincolo-ci --platform "$platform" \
+            --build-arg "SVINCOLO_REVISION=$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$tag" --provenance=false --sbom=false --load .
           sh scripts/check-image.sh "$tag" "$platform" "$GITHUB_SHA" "$evidence/svincolo"
           SVINCOLO_TEST_IMAGE="$tag" python3 -B tests/test_deployment_examples.py DeploymentExamples.test_first_container
       - name: Check release transport and performance budgets
@@ -117,6 +148,10 @@ jobs:
           cd "$RUNNER_TEMP/review"
           python3 "$GITHUB_WORKSPACE/scripts/stress-image.py" ./svincolo | tee stress.json
           sha256sum svincolo "svincolo-$ARCH.oci.tar" sbom.spdx.json provenance.intoto.json stress.json > SHA256SUMS
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: github.ref == 'refs/heads/main'
+        with:
+          key: tls-${{ matrix.arch }}
       - name: Check full TLS release capacity
         if: github.ref == 'refs/heads/main'
         run: |
@@ -140,7 +175,7 @@ jobs:
 
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: images
+    needs: [rust, dependencies, images]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

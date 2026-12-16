@@ -4,12 +4,18 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo install --locked --version 0.7.7 cargo-auditable
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
+# Keep the locked dependency graph in an exportable BuildKit layer. A
+# temporary library avoids linking a throwaway release binary with LTO.
+ENV RUSTFLAGS="-C target-feature=+crt-static"
+RUN mkdir src && touch src/lib.rs \
+    && target="$(rustc --print host-tuple)" \
+    && cargo auditable build --release --locked --target "$target" --lib \
+    && cargo clean --release --target "$target" -p svincolo \
+    && rm src/lib.rs
 COPY src ./src
 ARG SVINCOLO_REVISION=unknown
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/build/target \
-    target="$(rustc --print host-tuple)" \
-    && RUSTFLAGS="-C target-feature=+crt-static" cargo auditable build --release --locked --target "$target" \
+RUN target="$(rustc --print host-tuple)" \
+    && cargo auditable build --release --locked --target "$target" \
     && cp "target/$target/release/svincolo" /svincolo
 
 FROM scratch
