@@ -34,7 +34,9 @@ diagnostics remain advisory while the existing backlog is triaged.
 ## Measuring CI changes
 
 Run Verify Svincolo on a feature branch with `gh workflow run verify.yml --ref <branch>`.
-Use a second commit on the same branch to measure dependency reuse. Check
+Add `-f tls_capacity=true` to exercise the full TLS capacity test on a branch
+without publishing a candidate. Use a second commit on the same branch to measure
+dependency reuse. Check
 that BuildKit reports a cache hit for the dependency build and that the
 gateway prints the new revision. Rerunning the same SHA can reuse the whole
 image and overstate the improvement.

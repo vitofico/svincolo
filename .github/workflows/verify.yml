@@ -7,6 +7,11 @@ on:
   schedule:
     - cron: "26 4 * * *"
   workflow_dispatch:
+    inputs:
+      tls_capacity:
+        description: Run the main-branch TLS capacity checks on both images
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -47,8 +52,13 @@ jobs:
           test -x target/debug/svincolo
           cargo test --locked &
           rust_pid=$!
+          # Balance runtime policy and release rehearsals against the canary
+          # drain and remaining tests. Discovery still picks up new modules.
+          python3 -B -m unittest discover -s tests -p 'test_r*.py' &
+          policy_pid=$!
           status=0
-          python3 -B -m unittest discover -s tests -p "test_*.py" || status=$?
+          python3 -B -m unittest discover -s tests -p 'test_[!r]*' || status=$?
+          wait "$policy_pid" || status=$?
           wait "$rust_pid" || status=$?
           exit "$status"
 
@@ -149,11 +159,11 @@ jobs:
           python3 "$GITHUB_WORKSPACE/scripts/stress-image.py" ./svincolo | tee stress.json
           sha256sum svincolo "svincolo-$ARCH.oci.tar" sbom.spdx.json provenance.intoto.json stress.json > SHA256SUMS
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' || inputs.tls_capacity
         with:
           key: tls-${{ matrix.arch }}
       - name: Check full TLS release capacity
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' || inputs.tls_capacity
         run: |
           set -euo pipefail
           ulimit -Sn 65536
