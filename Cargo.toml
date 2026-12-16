@@ -35,5 +35,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 
 [profile.release]
 strip = true
-lto = true
-codegen-units = 1
+# Keep locked dependencies independently reusable when the revision changes.
+# Optimize for the scratch image size budget without whole-program LTO.
+opt-level = "z"
+lto = "off"
+codegen-units = 16

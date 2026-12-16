@@ -99,7 +99,7 @@ class AccountingLoop(unittest.TestCase):
             spend.initialize()
             mock = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Provider))
             Provider.calls.clear()
-            Thread(target=mock.serve_forever, daemon=True).start()
+            Thread(target=mock.serve_forever, kwargs={"poll_interval": .025}, daemon=True).start()
             stack.callback(mock.shutdown)
             config = root / "config.toml"
             config.write_text(configuration(mock.server_port))

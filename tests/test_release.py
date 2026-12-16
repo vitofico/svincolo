@@ -17,9 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 release = runpy.run_path(str(ROOT / "scripts/prepare-release.py"))
 
 FAKES = '''
-import json, os, shutil, sys
-from pathlib import Path
-command = Path(sys.argv[0]).name
+import os, sys
+command = os.path.basename(sys.argv[0])
 state = os.environ["STATE"]
 args = sys.argv[1:]
 with open(os.environ["CALLS"], "a") as out:
@@ -34,8 +33,9 @@ elif command == "gh":
         elif "--method" not in args:
             print("other" if state == "superseded" else "rev")
     elif args[:2] == ["run", "download"]:
+        import shutil
         arch = args[args.index("--name")+1].split("-")[-1]
-        shutil.copytree(Path(os.environ["CANDIDATES"]) / arch, args[-1])
+        shutil.copytree(os.path.join(os.environ["CANDIDATES"], arch), args[-1])
 elif command == "jq":
     sys.stdin.read()
     if state in ("draft","published"):
@@ -43,7 +43,9 @@ elif command == "jq":
 elif command == "docker":
     sys.stdin.read()
 elif command == "skopeo":
+    from pathlib import Path
     if args[0] == "copy" and args[-2].startswith("oci:"):
+        import json, shutil
         layout = Path(args[-2].split(":")[1])
         digest = json.loads((layout / "index.json").read_bytes())["manifests"][0]["digest"]
         shutil.copyfile(layout / "blobs/sha256" / digest.split(":")[1], os.environ["INDEX"])
@@ -134,7 +136,7 @@ class ReleaseTest(unittest.TestCase):
     def test_publish_steps_are_idempotent(self):
         for command in ["gh", "git", "skopeo", "docker", "jq", "cosign"]:
             fake = self.root / command
-            fake.write_text(f"#!{sys.executable}\n{FAKES}")
+            fake.write_text(f"#!{sys.executable} -S\n{FAKES}")
             fake.chmod(0o755)
         for state in ("fresh", "reserved", "draft", "published", "superseded"):
             with self.subTest(state=state):

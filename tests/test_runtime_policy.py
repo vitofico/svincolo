@@ -5,6 +5,7 @@ import hashlib
 from http.client import HTTPConnection
 import json
 import os
+import re
 from pathlib import Path
 import runpy
 import signal
@@ -212,7 +213,16 @@ class RuntimePolicy(unittest.TestCase):
             else:
                 self.fail("expected bounded accounting backpressure")
             before = len(calls)
-            time.sleep(5)
+            # Metrics are published atomically once a second. Keep the pipe
+            # blocked until the writer has reported both pressure signals.
+            path = folder / "metrics.prom"
+            def pressure_reported():
+                if not path.exists():
+                    return False
+                text = path.read_text()
+                return all(re.search(rf"svincolo_log_{key}_total [1-9]", text)
+                           for key in ("refused", "dropped"))
+            wait_for(pressure_reported)
             self.assertEqual(call()[0], 503)
             self.assertEqual(len(calls), before)
             metrics = (folder / "metrics.prom").read_text()
@@ -266,7 +276,10 @@ class RuntimePolicy(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=20) as pool:
                 results = [pool.submit(call, data=self.structured()) for _ in range(20)]
                 try:
-                    wait_for(lambda: sum(f.done() for f in results) >= 18)
+                    # The 18 refusals can arrive before both admitted retries
+                    # reach the mock. Observe both events before opening the gate.
+                    wait_for(lambda: calls.count("repeat") >= 2 and sum(f.done() for f in results) >= 18)
+                    self.assertEqual(sum(f.done() for f in results), 18)
                     self.assertEqual(calls.count("repeat"), 2)
                     self.assertEqual(calls.count("initial"), 20)
                 finally:
