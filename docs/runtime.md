@@ -13,6 +13,12 @@ below illustrate individual fields, not complete tables.
 | upstream | `background_aging_ms = 5000` | Promote waiting background tasks to interactive priority after this interval. Omission retains strict priority. Requires a queue and sufficient caller wait time to take effect. |
 | upstream or caller | `requests_per_minute = 60` and `burst = 3` | Start with three credits and refill at one per second. Without burst, capacity matches the configured rate. |
 
+In [durable mode](durable-jobs.md), `durable_wait_ms` covers the queue.
+The upstream request timeout starts at worker execution. A caller timeout
+also limits waiting and is reduced by the time since job submission. Background
+priority ages after five seconds by default. Ingress and execution have
+separate slot counts bounded by `max_in_flight` and share the byte budget.
+
 The optional request header `x-svincolo-timeout-ms` can shorten the route budget.
 It also limits the total lifetime of a streaming response. Without that header,
 a successful upstream SSE or NDJSON stream keeps its 120-second idle timeout.

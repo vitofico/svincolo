@@ -178,7 +178,7 @@ pub struct Dispatch<'a> {
     pub slots: Slots,
     pub rate: AttemptBudget<'a>,
     pub drain: watch::Receiver<bool>,
-    pub peer: &'a ClientSocket,
+    pub peer: Option<&'a ClientSocket>,
 }
 
 struct Blocked {
@@ -306,7 +306,13 @@ impl Dispatch<'_> {
         };
         queue.changed.notify_waiters();
         let caller_capacity = self.caller.as_ref().map(|caller| caller.limit.capacity);
-        let peer_closed = self.peer.closed();
+        let peer = self.peer;
+        let peer_closed = async move {
+            match peer {
+                Some(p) => p.closed().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::pin!(peer_closed);
         // Preserve the subscription across unrelated queue wakes. Otherwise a
         // refund between loop iterations could leave a stale ready_at cached.
@@ -412,7 +418,7 @@ impl Dispatch<'_> {
                 retry: false,
             });
         } else {
-            if self.peer.is_closed() {
+            if self.peer.is_some_and(ClientSocket::is_closed) {
                 return Err(DISCONNECTED.into());
             }
             self.rate.check_upstream(std::time::Instant::now())?;
@@ -467,7 +473,7 @@ impl Dispatch<'_> {
     // Keep the rate wait duration through initial admission. Converting to
     // Failure here would discard it and immediately retry on slot releases.
     fn charge(&mut self) -> Result<(), Blocked> {
-        if self.peer.is_closed() {
+        if self.peer.is_some_and(ClientSocket::is_closed) {
             return Err(DISCONNECTED.into());
         }
         self.rate
@@ -600,7 +606,7 @@ mod tests {
                 slots: Slots::default(),
                 rate: make(),
                 drain: rx.clone(),
-                peer: &peer,
+                peer: Some(&peer),
             };
             let admission = second.admit(None);
             tokio::pin!(admission);

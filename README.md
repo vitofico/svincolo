@@ -24,6 +24,9 @@ the same API surface. [Configure model tiers and discovery](docs/configuration.m
   are checked against the caller's original schema.
 - **Bounded transport.** Configure caller and upstream limits, opt-in queues,
   and graceful drain. Reload routes and credential files as one snapshot.
+- **[Durable jobs](docs/durable-jobs.md).** Share one PostgreSQL queue across
+  replicas. Wait for a live response or submit with `Prefer: respond-async`
+  and retrieve the result later.
 - **Per-app cost reporting.** Attribute usage to each caller and upstream model,
   track estimated provider charges, and export a monthly breakdown from the
   [operator dashboard](#operator-cost-dashboard).
