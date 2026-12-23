@@ -97,6 +97,25 @@ observed failure. It does not certify a valid answer or delivery to the user.
 The shutdown event distinguishes normal drain, second signal and grace expiry.
 Set the supervisor's grace above drain delay plus router grace.
 
+For upstreams labeled `provider = "openai"` (or named `openai` by default),
+look for `openai_error` on stdout. Join on `request_id` with `destination`
+for the route, model and final outcome. Each HTTP error with a completed
+error-body read has its own one-based `attempt`, including intermediate
+format refusals. Router refusals and transport failures are separate.
+
+Use `status`, `error_type`, `error_code` and `error_param` to identify
+the failure. `message_hint` is a matched phrase such as `slow down`, not
+a diagnosis. Unknown strings become `other`. Missing or null fields are
+null. Unrecognized, empty or oversized bodies have a `body` label instead.
+Diagnostics skip parsing bodies larger than 16 KiB. The event excludes
+prompts, free-form messages and raw responses.
+
+When available, `openai_request_id` (req_ and 32 hex digits) lets support
+trace the exact request. Numeric retry delays (`retry_after_s`,
+`retry_after_ms`), boolean `should_retry`, and request and token limits
+and remaining counts reflect the response headers. A missing counter
+does not establish that capacity was available.
+
 Upgrade the usage collector before the router. If the router must roll back,
 keep the v2-aware collector running so that replay can still classify newer
 events. Do not reset the ledger to clear a conflict.

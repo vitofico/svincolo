@@ -1,3 +1,5 @@
+mod openai;
+
 use crate::config::{Surface, Upstream, valid_anthropic_version};
 use crate::{queue::Dispatch, rate::RateLimited};
 use axum::body::Body;
@@ -295,6 +297,15 @@ pub async fn forward(
         streaming_body(upstream_response, stream_deadline, streaming)
     } else {
         let (body, changed) = error_body(&mut upstream_response, finder.as_ref(), deadline).await?;
+        if upstream.provider == "openai" {
+            crate::output::diagnostic(openai::diagnostic(
+                request_id,
+                *attempts,
+                status,
+                &response_headers,
+                &body,
+            ));
+        }
         if changed {
             for name in STALE_BODY_METADATA {
                 response_headers.remove(*name);
