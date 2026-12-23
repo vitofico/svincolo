@@ -156,6 +156,7 @@ pub struct OutboundBody {
 }
 
 pub struct Target<'a> {
+    pub durable: Option<&'a crate::server::durable::Store>,
     pub spend_dir: Option<&'a std::path::Path>,
     pub caller: &'a str,
     pub ledger: &'a crate::spend::Ledger,
@@ -176,6 +177,7 @@ pub async fn forward(
     attempts: &mut u8,
 ) -> Result<Response, Failure> {
     let Target {
+        durable,
         spend_dir,
         caller,
         client,
@@ -248,6 +250,11 @@ pub async fn forward(
     }
     if Instant::now() >= deadline {
         return Err(Failure::timeout("false"));
+    }
+    if let Some(store) = durable {
+        timeout_at(deadline, store.authorize_send(request_id, *attempts > 0))
+            .await
+            .map_err(|_| Failure::timeout("false"))??;
     }
     admission.rate.commit();
     crate::telemetry::attempt();

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Durable jobs
+
+- Enable [shared PostgreSQL admission](docs/durable-jobs.md) with
+  `SVINCOLO_DATABASE_URL` for synchronous and asynchronous requests. Use a
+  dedicated database over a private socket or encrypted proxy. Treat stored
+  prompts and responses as sensitive. Configure stable caller identities.
+- Before rollback stop new submissions, drain queued and running jobs, and
+  retrieve needed results. Remove the database setting and durable-only TOML
+  fields before restoring the previous release. Preserve the database for
+  reconciliation of interrupted provider requests.
+
 ### Operator migration
 
 - Review `[[caller]]` grants before upgrading. An omitted `routes` now grants every configured route, including future additions. An explicit list keeps the previous restriction. For compatibility across older and newer versions use `routes = ["*"]` only when every route is intended.

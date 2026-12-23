@@ -245,6 +245,10 @@ buckets intact and returns 429 with the time to the next token in
 response still reports the attempts already sent. Balances carry over
 when the config reloads for the same caller or upstream.
 
+With `SVINCOLO_DATABASE_URL` set, all inference requests use the
+[durable queue](durable-jobs.md). The following in-memory waiting rules
+apply only when the database is unset.
+
 Set `queue_limit` on an upstream to enable waiting for its concurrency or
 rate limit. The default is zero, which preserves immediate refusals.
 `max_wait_ms` defaults to 10000 and is capped at 30000. Callers can opt in to

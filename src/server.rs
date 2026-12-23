@@ -43,13 +43,17 @@ use crate::{
     usage_log::{ManagedUsageEvent, NativeUsageEvent, UsageIdentity},
 };
 
+#[path = "durable/mod.rs"]
+pub(crate) mod durable;
 struct App {
+    store: Option<Arc<durable::Store>>,
     spend_dir: Option<PathBuf>,
     ledger: crate::spend::Ledger,
     current: watch::Sender<Arc<Snapshot>>,
     client: reqwest::Client,
     budget: Arc<Capacity>,
     active: Arc<Capacity>,
+    submissions: Arc<Capacity>,
     queue_bytes: Arc<Capacity>,
     observation_budget: Arc<Capacity>,
     draining: watch::Sender<bool>,
@@ -77,6 +81,7 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
         ShutdownSignals::new().map_err(|error| format!("signal setup failed: {error}"))?;
     let reload_signal =
         ReloadSignal::new().map_err(|error| format!("reload signal setup failed: {error}"))?;
+    let store = durable::Store::open(&config).await?;
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|error| format!("bind failed: {error}"))?;
@@ -90,16 +95,22 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
         cloud.cancel();
     }
     let app = Arc::new(App {
+        store,
         ledger: Default::default(),
         spend_dir: std::env::var_os("SVINCOLO_SPEND_DIR").map(PathBuf::from),
         client,
         budget: Arc::new(Capacity::default()),
         active: Arc::new(Capacity::default()),
+        submissions: Arc::new(Capacity::default()),
         queue_bytes: Arc::new(Capacity::default()),
         observation_budget: Arc::new(Capacity::default()),
         current: watch::Sender::new(admission.snapshot(config, cloud)),
         draining: watch::Sender::new(false),
     });
+    let workers = app
+        .store
+        .as_ref()
+        .map(|_| tokio::spawn(durable::run(app.clone())));
     if let Some(path) = std::env::var_os("SVINCOLO_METRICS_FILE") {
         let handle = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -111,6 +122,7 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
                     app.queued(),
                     app.budget.used(),
                     app.observation_budget.used(),
+                    &durable::metrics(&app).await,
                 )
                 .await;
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -121,6 +133,10 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
     let mut server = std::pin::pin!(serve_connections(listener, Arc::clone(&app), stop));
 
     tokio::select! {
+        () = async {
+            if let Some(store)=&app.store {store.disconnected().await}
+            else {std::future::pending::<()>().await}
+        } => return Err("durable database session lost; restart required".into()),
         () = &mut server => return Ok(()),
         () = signals.recv() => {},
         () = state::reload(path, Arc::new(inputs), admission, &app.current, reload_signal) => unreachable!(),
@@ -140,7 +156,7 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
 
     let result = tokio::select! {
         () = signals.recv() => {app.shutdown("second_signal",drain_started);return Ok(())},
-        result = tokio::time::timeout(Duration::from_secs(grace), server) => result,
+        result = tokio::time::timeout(Duration::from_secs(grace), async {server.await; if let Some(w)=workers {let _=w.await;} }) => result,
     };
     match result {
         Ok(()) => {
@@ -196,7 +212,9 @@ async fn serve_connection(stream: TcpStream, app: Arc<App>, shutdown: Cancellati
     let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
         let app = Arc::clone(&app);
         let peer = peer.clone();
-        async move { Ok::<_, Infallible>(dispatch(app, request.map(Body::new), &peer).await) }
+        async move {
+            Ok::<_, Infallible>(dispatch(app, request.map(Body::new), Some(&peer), None).await)
+        }
     });
     let mut http = http1::Builder::new();
     http.timer(TokioTimer::new())
@@ -245,7 +263,12 @@ impl ShutdownSignals {
     }
 }
 
-async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Response {
+async fn dispatch(
+    app: Arc<App>,
+    request: Request,
+    peer: Option<&ClientSocket>,
+    job: Option<&durable::Job>,
+) -> Response {
     let mut drain = app.draining.subscribe();
     let draining = *drain.borrow_and_update();
     let path = request.uri().path();
@@ -257,6 +280,21 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
     }
     let started = Instant::now();
     let mut meta = Metadata::new();
+    if let Some(job) = job {
+        meta.id = job.id.clone();
+    }
+    if request.method() == Method::GET
+        && path.starts_with("/v1/jobs/")
+        && let Some(store) = &app.store
+    {
+        let snapshot = app.current.borrow().clone();
+        let Some(caller) =
+            caller_token(request.headers()).and_then(|t| snapshot.config.authenticate(t))
+        else {
+            return meta.error(durable::AUTH);
+        };
+        return store.get(&caller.name, &path[9..], false).await;
+    }
     let (surface, discover) = match (request.method(), path) {
         (&Method::POST, "/v1/chat/completions") => (Surface::Chat, false),
         (&Method::POST, "/v1/responses") => (Surface::Responses, false),
@@ -304,7 +342,14 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
     let headers = &parts.headers;
     let snapshot = Arc::clone(&app.current.borrow());
     let config = &snapshot.config;
-    let caller = if config.callers.is_empty() {
+    let caller = if let Some(job) = job {
+        let Some(c) = config.callers.iter().find(|c| c.name == job.actor) else {
+            return meta.error(durable::AUTH);
+        };
+        Some(c)
+    } else if config.callers.is_empty() && app.store.is_some() {
+        return meta.error(durable::AUTH);
+    } else if config.callers.is_empty() {
         None
     } else {
         let Some(caller) = caller_token(headers).and_then(|token| config.authenticate(token))
@@ -409,7 +454,11 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
             "Expected an uncompressed request body.",
         ));
     }
-    let caller_slot = match caller {
+    let submitting = app.store.is_some() && job.is_none();
+    if app.store.is_none() && durable::wants_async(headers) {
+        return meta.error(durable::OFFLINE);
+    }
+    let caller_slot = match caller.filter(|_| !submitting) {
         Some(caller) => {
             let max = caller.max_concurrent.unwrap_or(usize::MAX);
             let slot = snapshot.callers[&caller.name].reserve(1, max);
@@ -420,7 +469,14 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
         }
         None => None,
     };
-    let Some(active) = app.active.reserve(1, config.max_in_flight) else {
+    // Keep ingress available when every execution slot is occupied. Both
+    // stages still draw from the same byte budget.
+    let capacity = if submitting {
+        &app.submissions
+    } else {
+        &app.active
+    };
+    let Some(active) = capacity.reserve(1, config.max_in_flight) else {
         return meta.error(Fault::local(
             429,
             "server_busy",
@@ -467,7 +523,11 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
                 max: route.upstream.max_concurrent.unwrap_or(usize::MAX),
             },
             wait: Wait {
-                limit: route.upstream.queue_limit,
+                limit: if app.store.is_some() {
+                    0
+                } else {
+                    route.upstream.queue_limit
+                },
                 aging: route
                     .upstream
                     .background_aging_ms
@@ -522,7 +582,7 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
             ),
         ))
     };
-    if snapshot.upload_queue {
+    if snapshot.upload_queue && app.store.is_none() {
         let prefix = tokio::select! {
             biased;
             _ = drain.wait_for(|draining| *draining) => return meta.error(DRAINING),
@@ -614,6 +674,37 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
     if *drain.borrow() {
         return meta.error(DRAINING);
     }
+    if app.store.is_none() && route.upstream.tokens_per_minute.is_some() {
+        return meta.error(durable::OFFLINE);
+    }
+    if submitting {
+        let wait_limit = route
+            .upstream
+            .durable_wait_ms
+            .min(client_timeout.unwrap_or(u64::MAX));
+        let (priority, wait) = match queue_preferences(headers, caller, wait_limit) {
+            Ok(p) => p,
+            Err(f) => return meta.error(f),
+        };
+        let submission = durable::Submission {
+            parts: &parts,
+            body: &body,
+            caller: caller.unwrap(),
+            route,
+            model: &model.name,
+            priority,
+            wait,
+            max: config.max_in_flight,
+        };
+        let store = app.store.as_ref().unwrap();
+        let receipt = store.submit(submission).await;
+        drop(body);
+        drop(slots);
+        return match receipt {
+            Ok((id, actor, asynchronous)) => store.get(&actor, &id, !asynchronous).await,
+            Err(f) => meta.error(f),
+        };
+    }
     let mut admission = if let Some((name, admission)) = provisional {
         if name != model.name {
             return meta.error(bad_body);
@@ -633,6 +724,7 @@ async fn dispatch(app: Arc<App>, request: Request, peer: &ClientSocket) -> Respo
     let mut working = None;
     let request_id = meta.id.clone();
     let target = upstream::Target {
+        durable: app.store.as_deref(),
         spend_dir: app.spend_dir.as_deref(),
         ledger: &app.ledger,
         request_id: &request_id,

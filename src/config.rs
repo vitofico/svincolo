@@ -109,6 +109,8 @@ pub struct Upstream {
     profile: ProviderProfile,
     max_token_field: Option<&'static str>,
     pub request_timeout_ms: u64,
+    pub durable_wait_ms: u64,
+    pub tokens_per_minute: Option<NonZeroU32>,
     pub background_aging_ms: Option<u64>,
     pub max_concurrent_retries: Option<usize>,
     pub queue_limit: usize,
@@ -175,6 +177,7 @@ impl Locality {
 }
 
 pub struct Caller {
+    pub durable_queue_limit: Option<NonZeroU32>,
     pub name: String,
     pub max_concurrent: Option<usize>,
     pub requests_per_minute: Option<NonZeroU32>,
@@ -281,6 +284,8 @@ struct UpstreamConfig {
     requests_per_minute: Option<NonZeroU32>,
     burst: Option<NonZeroU32>,
     request_timeout_ms: Option<u64>,
+    durable_wait_ms: Option<u64>,
+    tokens_per_minute: Option<NonZeroU32>,
     background_aging_ms: Option<u64>,
     max_concurrent_retries: Option<usize>,
     managed_profile: Option<CompatibleProfile>,
@@ -465,6 +470,8 @@ struct CallerConfig {
     max_concurrent: Option<usize>,
     requests_per_minute: Option<NonZeroU32>,
     burst: Option<NonZeroU32>,
+    #[serde(default)]
+    durable_queue_limit: Option<NonZeroU32>,
     #[serde(default)]
     over_limit: OverLimit,
     #[serde(default)]
@@ -739,6 +746,7 @@ impl Config {
                 requests_per_minute: caller.requests_per_minute,
                 burst: validate_burst(caller.burst, caller.requests_per_minute, &location)?,
                 surface_grants: caller.surface_grants,
+                durable_queue_limit: caller.durable_queue_limit,
                 over_limit: caller.over_limit,
                 priority: caller.priority,
                 token_hashes,
@@ -953,6 +961,12 @@ impl UpstreamConfig {
         if queue_limit > 1000 {
             return Err(format!("{location}.queue_limit must be between 0 and 1000"));
         }
+        let durable_wait_ms = self.durable_wait_ms.unwrap_or(300_000);
+        if !(1..=86400000).contains(&durable_wait_ms) {
+            return Err(format!(
+                "{location}.durable_wait_ms must be between 1 and 86400000"
+            ));
+        }
         let max_wait_ms = self.max_wait_ms.unwrap_or(10_000);
         if max_wait_ms > 30_000 {
             return Err(format!(
@@ -992,6 +1006,8 @@ impl UpstreamConfig {
             ));
         }
         Ok(Upstream {
+            durable_wait_ms,
+            tokens_per_minute: self.tokens_per_minute,
             background_aging_ms: self.background_aging_ms,
             profile,
             max_token_field,

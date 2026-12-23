@@ -45,7 +45,14 @@ async fn publish(path: &Path, bytes: &[u8]) -> bool {
     true
 }
 
-pub async fn metrics(path: &Path, active: usize, queued: usize, buffered: usize, observed: usize) {
+pub async fn metrics(
+    path: &Path,
+    active: usize,
+    queued: usize,
+    buffered: usize,
+    observed: usize,
+    durable: &str,
+) {
     let mut text = String::new();
     for (name, value) in [
         ("active", active as u64),
@@ -71,6 +78,7 @@ pub async fn metrics(path: &Path, active: usize, queued: usize, buffered: usize,
     ] {
         text.push_str(&format!("svincolo_{name} {value}\n"));
     }
+    text.push_str(durable);
     publish(path, text.as_bytes()).await;
 }
 
