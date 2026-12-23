@@ -79,6 +79,15 @@ async fn observe_chat_and_repairs_without_rewriting_streams() {
                         .to_string(),
                     )
                 }
+                7 => {
+                    response = response.status(503)
+                        .header("x-request-id", "req_0123456789abcdef0123456789abcdef")
+                        .header("retry-after", "3")
+                        .header("x-ratelimit-remaining-requests", "9999")
+                        .header("x-should-retry", "true")
+                        .header("x-private", "private-header");
+                    Body::from(r#"{"error":{"type":"server_error","code":"overloaded","param":null,"message":"Overloaded: private-input synthetic-only","details":"private-extra"}}"#)
+                }
                 _ => panic!("unexpected provider request"),
             };
             response.body(body).unwrap()
@@ -99,6 +108,7 @@ version=1
 listen="127.0.0.1:0"
 [[upstream]]
 name="test"
+provider="openai"
 kind="openai"
 base_url="http://{mock_addr}/v1"
 key_file="key"
@@ -238,5 +248,42 @@ validation_retries=1
         assert_eq!(row["mode"], "prompt");
         assert!(row["timestamp_s"].is_u64());
     }
+    let failure =
+        post(json!({"model":"managed","messages":[{"role":"user","content":"private-input"}]}))
+            .await
+            .unwrap();
+    assert_eq!(failure.status(), 503);
+    assert_eq!(failure.headers()["x-svincolo-origin"], "upstream");
+    let id = failure.headers()["x-svincolo-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let wire = failure.text().await.unwrap();
+    assert!(wire.contains("private-input"));
+    assert!(!wire.contains("synthetic-only"));
+    let lines = fs::read_to_string(&events).unwrap();
+    for output in [&lines, &fs::read_to_string(&stderr).unwrap()] {
+        assert!(!output.contains("private-"));
+        assert!(!output.contains("synthetic-only"));
+    }
+    let errors: Vec<_> = lines
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row["event"] == "openai_error")
+        .collect();
+    assert_eq!(errors.len(), 2);
+    assert_eq!(errors[0]["status"], 400);
+    assert_eq!(errors[0]["error_param"], "response_format");
+    assert_eq!(errors[0]["request_id"], managed["request_id"]);
+    assert_eq!(
+        errors[1],
+        json!({
+            "event":"openai_error", "request_id":id, "attempt":1, "status":503,
+            "openai_request_id":"req_0123456789abcdef0123456789abcdef",
+            "retry_after_s":3, "should_retry":true, "remaining_requests":9999,
+            "error_type":"server_error", "error_code":"overloaded",
+            "error_param":null, "message_hint":"overloaded"
+        })
+    );
     server.abort();
 }
