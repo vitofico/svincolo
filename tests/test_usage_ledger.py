@@ -38,6 +38,20 @@ class AccountingTest(unittest.TestCase):
         self.addCleanup(directory.stop)
         spend.initialize()
 
+    def test_surface_pricing_and_per_unit_gap_counts(self):
+        prices = read_prices({**rates(0), "image_input_tokens": 0, "image_output_tokens": 1})
+        config = self.root / "router.toml"
+        config.write_text('[[upstream]]\nname="cloud"\n[[route]]\nname="model"\n'
+                          'upstream="cloud"\nsurfaces={chat="raw",images="raw"}\n')
+        rows = list(report.preflight(config, prices, NOW.date()))
+        self.assertEqual([r["status"] for r in rows], ["free", "priced"])
+        units = usage("one", surface="images", event="native_usage", known_attempts=0, image_count=3)
+        tokens = usage("two", surface="images", event="native_usage", image_input_tokens=2, image_output_tokens=3)
+        row = report.price_event(units, {})
+        row.add(report.price_event(tokens, {}))
+        cards = report.price_repairs({("editor", "cloud", "model", "images"): row})
+        self.assertEqual(cards.count("1 request with pricing gaps"), 2)
+
     def test_conflicts_and_invalid_usage_distinguished_from_noise(self):
         api = FakeAPI()
         api.current = b"startup\n" + line("ok", input_tokens=3) * 2 + line("ok", input_tokens=9)
@@ -225,8 +239,19 @@ class AccountingTest(unittest.TestCase):
         table.write_text(json.dumps({"cloud": {"model": {"2026-01-01": rates()}}}))
         args = [sys.executable, "-B", str(collector.__file__), "import-jsonl", "--prices", table,
                 "--spend-dir", spend.DIR, "--data-dir", self.root, logs[1]]
+        logs[1].write_text(jsonl(recent, usage("future", 4102444800)))
         subprocess.run(args, capture_output=True, check=True)
         self.assertEqual(spend.read("usage.json")["recorded_at"], recent["timestamp_s"])
+
+    def test_offline_snapshot_excludes_later_same_day_usage(self):
+        spend.atomic("limits.json", {"app": {"editor": {"reserve_micro_usd": 1}}, "provider": {}})
+        stamp = int(NOW.timestamp())
+        for event in (usage("now", stamp, input_tokens=20), usage("future", stamp + 90, input_tokens=40)):
+            collector.ingest(self.db, json.dumps(event).encode(), NOW)
+        collector.publish_usage(self.db, NOW, report, prices=read_prices(rates()), recorded_at=stamp)
+        state = spend.read("usage.json")
+        self.assertEqual(state["periods"]["day"]["app_tokens"], {"editor": 20})
+        self.assertEqual(state["priced_request_ids"], ["now"])
 
     def test_free_models_track_token_caps_and_unknowns(self):
         api = FakeAPI()

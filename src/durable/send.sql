@@ -5,7 +5,7 @@ WITH recent AS (
  UNION ALL SELECT upstream,tokens FROM sv_jobs WHERE state='running' AND NOT sent
 ), marked AS (
  UPDATE sv_jobs j SET sent=true
- WHERE id=$1 AND worker=pg_backend_pid() AND state='running'
+ WHERE id=$1 AND worker=pg_backend_pid() AND state='running' AND (sent OR deadline>clock_timestamp())
  AND (NOT $2 OR (
    (rpm IS NULL OR rpm > (SELECT count(*) FROM recent c WHERE c.upstream=j.upstream))
    AND (tpm IS NULL OR tpm >= tokens+(SELECT coalesce(sum(c.tokens),0)

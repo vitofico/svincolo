@@ -164,7 +164,7 @@ def ingest(db, body, logged):
     except ValueError as exc:
         # The decoder only raises fixed reason strings, never field values.
         stamp = int(logged.timestamp())
-        note_issue(db, "invalid usage · " + str(exc), stamp, stamp + 1, b"invalid:" + body)
+        note_issue(db, "invalid usage · " + str(exc), stamp, stamp + 1, f"invalid:{stamp}:".encode() + body)
         return "invalid"
     if event is None:
         return "ignored"
@@ -231,13 +231,13 @@ def collect_stream(db, api, name, uid, generation, previous):
     with db, response:
         for line in response:
             stamp, separator, body = line.partition(b" ")
-            if not separator:
-                continue
             try:
                 logged = datetime.fromisoformat(stamp.decode("ascii").replace("Z", "+00:00"))
-                if logged.tzinfo is None:
-                    continue
+                if not separator or logged.tzinfo is None:
+                    raise ValueError
             except ValueError:
+                # Recover the embedded usage time without moving the stream cursor.
+                ingest(db, line if line.lstrip().startswith(b"{") else body, datetime.now(UTC))
                 continue
             if latest is None or logged > latest:
                 latest = logged
@@ -261,6 +261,13 @@ def collect(db, api):
                 continue
             generation = status["restartCount"]
             state = status.get("state", {})
+            # Kubernetes only retains the immediately preceding generation.
+            last = db.execute("SELECT generation, latest FROM streams WHERE uid=? "
+                              "ORDER BY generation DESC LIMIT 1", (metadata["uid"],)).fetchone()
+            if last and generation > last[0] + 1:
+                start = int(datetime.fromisoformat(last[1]).timestamp()) if last[1] else 0
+                note_issue(db, "skipped container logs", start, int(datetime.now(UTC).timestamp()) + 1,
+                           f"skipped:{metadata['uid']}:{last[0]}:{generation}".encode())
             streams = []
             if generation:
                 streams.append((generation - 1, True))
@@ -327,10 +334,13 @@ class LiveUsage:
         self.signature = None
         self.last_row = 0
 
-    def refresh(self, db, pricing, rates, now):
+    def refresh(self, db, pricing, rates, now, recorded_at=None):
         windows = spend.windows(now)
         start = min(int(left.timestamp()) for left, _ in windows.values())
         end = int(windows["day"][1].timestamp())
+        if recorded_at is not None:
+            # Offline imports must exclude later same-day records from totals.
+            end = min(end, recorded_at + 1)
         epoch, = db.execute("SELECT generation FROM history_epoch").fetchone()
         # Midnight or a reprice invalidates the cache, including historical tiers.
         signature = (start, end, epoch, rates)
@@ -398,7 +408,7 @@ def publish_usage(db, now, pricing, *, cache=None, prices=None, recorded_at=None
     if prices is None:
         prices = pricing.read_prices(PRICE_TABLE)
     cache = cache or LiveUsage()
-    changed = cache.refresh(db, pricing, prices, now)
+    changed = cache.refresh(db, pricing, prices, now, recorded_at)
     periods = {}
     for period, (start, end) in spend.windows(now).items():
         groups = cache.groups(pricing, start, end)
@@ -605,7 +615,14 @@ def import_logs(db, paths, now):
         for path in paths:
             with path.open("rb") as stream:
                 for line in stream:
-                    status = ingest(db, line, now)
+                    logged = now
+                    try:
+                        source = json.loads(line)
+                        if isinstance(source, dict):
+                            logged = datetime.fromtimestamp(load_renderer(RENDERER).timestamp(source), UTC)
+                    except (ValueError, RecursionError, OverflowError, OSError):
+                        pass
+                    status = ingest(db, line, logged)
                     counts[status] = counts.get(status, 0) + 1
     return counts
 
@@ -641,7 +658,11 @@ def standalone():
             stats = import_logs(db, args.logs, now)
             problems = open_issues(db, now)
             # Rereading old files must never make historical activity look current.
-            recorded_at, = db.execute("SELECT COALESCE(MAX(timestamp_s), 0) FROM usage").fetchone()
+            recorded_at, = db.execute("SELECT MAX(timestamp_s) FROM usage WHERE timestamp_s <= ?",
+                                      (int(now.timestamp()),)).fetchone()
+            if recorded_at is None and db.execute("SELECT 1 FROM usage LIMIT 1").fetchone():
+                problems["no usage at or before import time"] = 1
+            recorded_at = recorded_at or 0
             complete = not incomplete(problems)
             if complete:
                 publish_usage(db, now, pricing, prices=rates, recorded_at=recorded_at)

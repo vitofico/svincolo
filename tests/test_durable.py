@@ -102,9 +102,11 @@ key_file = "{name}"
 routes = ["test"]
 durable_queue_limit = 1
 ''' for name in ["alice", "bob"]))
+            output = (root / "events").open("ab")
+            self.addCleanup(output.close)
             process = subprocess.Popen(
                 ["target/debug/svincolo", "serve", "--config", str(path)],
-                env=dict(os.environ, SVINCOLO_DATABASE_URL=os.environ["SVINCOLO_TEST_DATABASE_URL"],
+                stdout=output, env=dict(os.environ, SVINCOLO_DATABASE_URL=os.environ["SVINCOLO_TEST_DATABASE_URL"],
                          SVINCOLO_METRICS_FILE=str(root / "metrics")))
             self.addCleanup(process.wait)
             self.addCleanup(process.kill)
@@ -152,7 +154,22 @@ durable_queue_limit = 1
             results = list(pool.map(lambda p: post(p, "race", "race", True),
                                     [port, other] * 4))
         self.assertTrue(all(r[0] == 200 for r in results))
-        self.assertEqual(post(port, "throttle", "retry", True)[0], 200)
+        status, _, headers = post(port, "throttle", "retry", True)
+        self.assertEqual(status, 200)
+        job = headers["x-svincolo-job-id"]
+        # The two replicas may drain their output queues in either order.
+        for _ in range(100):
+            attempt_ids = []
+            for line in (root / "events").read_bytes().splitlines(keepends=True):
+                if not line.endswith(b"\n") or b'"native_usage"' not in line:
+                    continue
+                request_id = json.loads(line)["request_id"]
+                if request_id.startswith(job):
+                    attempt_ids.append(request_id)
+            if len(attempt_ids) >= 2:
+                break
+            time.sleep(.02)
+        self.assertCountEqual(attempt_ids, [job, job + "-2"])
         self.assertEqual(calls, ["hold", "pending", "race", "throttle", "throttle"])
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
         self.addCleanup(conn.close)

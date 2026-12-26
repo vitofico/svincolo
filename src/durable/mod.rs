@@ -26,6 +26,7 @@ pub(crate) struct Store {
 }
 pub(super) struct Job {
     pub id: String,
+    pub attempt: i32,
     pub actor: String,
 }
 pub(super) struct Submission<'a> {
@@ -254,7 +255,7 @@ impl Store {
         let count = tx
             .query_one(
                 "SELECT count(*),count(*) FILTER(WHERE actor=$2)
-             FROM sv_jobs WHERE upstream=$1 AND state='queued'",
+             FROM sv_jobs WHERE upstream=$1 AND state='queued' AND deadline>clock_timestamp()",
                 &[&u.name, &actor],
             )
             .await

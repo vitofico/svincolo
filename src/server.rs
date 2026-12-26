@@ -722,9 +722,14 @@ async fn dispatch(
     admission.wait.bytes =
         retained_bytes + settings.map_or(0, |_| managed::WORK_RESERVATION as usize);
     let mut working = None;
-    let request_id = meta.id.clone();
+    // Retried jobs retain their public ID and send fence. Each dispatch
+    // needs its own usage record and outstanding spend reservation.
+    let request_id = match job {
+        Some(j) if j.attempt > 1 => format!("{}-{}", j.id, j.attempt),
+        _ => meta.id.clone(),
+    };
     let target = upstream::Target {
-        durable: app.store.as_deref(),
+        durable: app.store.as_deref().zip(job.map(|j| j.id.as_str())),
         spend_dir: app.spend_dir.as_deref(),
         ledger: &app.ledger,
         request_id: &request_id,
@@ -745,7 +750,7 @@ async fn dispatch(
     };
     let mut native = settings.is_none().then(|| {
         NativeUsageEvent::new(
-            UsageIdentity::new(&meta.id, caller, route, &model.name, ticket.take()),
+            UsageIdentity::new(&request_id, caller, route, &model.name, ticket.take()),
             surface,
             audio.and_then(crate::audio_duration::milliseconds),
         )
@@ -784,7 +789,13 @@ async fn dispatch(
             drop(body);
             meta.dropped_params = prepared.dropped_params.join(",");
             let mut usage = ManagedUsageEvent {
-                identity: UsageIdentity::new(&meta.id, caller, route, &model.name, ticket.take()),
+                identity: UsageIdentity::new(
+                    &request_id,
+                    caller,
+                    route,
+                    &model.name,
+                    ticket.take(),
+                ),
                 report: managed::Report::default(),
             };
             let result = prepared
