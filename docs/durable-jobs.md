@@ -116,6 +116,9 @@ Disconnecting after acceptance leaves work running.
   completions after cooldown restore one slot each. Explicit throttling and
   pre-dispatch 429/503 refusals can retry up to three times within the queue
   deadline, with 1, 2 and 4 second delays extended by numeric Retry-After.
+  The first dispatch uses the job ID as its usage record ID. Later dispatches
+  append the attempt number (for example `-2`) so each can be priced and
+  reconciled independently. The public job ID stays the same.
   Set `x-svincolo-no-retry: true` to disable these retries.
 - Terminal states are completed, failed, expired and uncertain. An interrupted
   HTTP connection cannot survive a restart. Use the job ID or the original key.

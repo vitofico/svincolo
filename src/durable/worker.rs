@@ -87,11 +87,12 @@ fn rebuild(row: &Row) -> Option<Request> {
 async fn perform(app: &Arc<App>, store: &Store, row: Row) -> Result<(), Error> {
     let job = Job {
         id: row.get("id"),
+        attempt: row.get("attempts"),
         actor: row.get("actor"),
     };
     let id = &job.id;
     let upstream: String = row.get("upstream");
-    let attempts: i32 = row.get("attempts");
+    let attempts = job.attempt;
     let cap: i32 = row.get("concurrency");
     let request = rebuild(&row);
     let no_retry = request.as_ref().is_some_and(|r| {
@@ -119,7 +120,8 @@ async fn perform(app: &Arc<App>, store: &Store, row: Row) -> Result<(), Error> {
         .get(header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok()?.parse::<i64>().ok())
         .unwrap_or(0)
-        .clamp(0, 86400);
+        // Keep interval arithmetic within PostgreSQL timestamp range.
+        .clamp(0, 9_000_000_000_000);
     if status == 429 && provider {
         let db = store.db.lock().await;
         db.execute(

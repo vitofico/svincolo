@@ -6,7 +6,7 @@ import base64
 import io
 from pathlib import Path
 from bisect import bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass, fields
 from datetime import date, datetime, timezone
@@ -150,7 +150,13 @@ class Price:
             return self.audio_duration_rate is not None or self.audio_input_rate is not None
         return bool(self.rates)
 
-    def is_free(self):
+    def is_free(self, surface=None):
+        if surface == "images":
+            return not any((*self.image_rates, *(self.image_units or {}).values()))
+        if surface == "transcriptions":
+            return not (self.audio_input_rate or self.audio_duration_rate)
+        if surface is not None:
+            return not any((*self.rates, *self.long_rates, *self.cache_rates))
         return not any((*self.rates, *self.long_rates, *self.cache_rates,
                         *self.image_rates, *(self.image_units or {}).values(),
                         self.audio_input_rate, self.audio_duration_rate))
@@ -364,7 +370,7 @@ class Totals:
 
     def __post_init__(self):
         self.gaps = set()
-        self.gap_requests = 0
+        self.gap_requests = Counter()
         self.image_count = 0
 
     def add(self, row):
@@ -452,7 +458,7 @@ def price_event(event, prices):
             row.unpriced_attempts += measured
         if measured:
             row.gaps.add((day.isoformat(), reason, billing_unit(part)))
-    row.gap_requests = int(bool(row.gaps))
+    row.gap_requests.update({(reason, unit) for _, reason, unit in row.gaps})
     return row
 
 
@@ -531,7 +537,7 @@ def preflight(path, prices, day):
             elif rates is None or not rates.compatible(surface):
                 status = "incompatible"
             else:
-                status = "free" if rates.is_free() else "priced"
+                status = "free" if rates.is_free(surface) else "priced"
             yield dict(route=route["name"], provider=provider, model=model, surface=surface, status=status,
                        as_of=day.isoformat(), source=price.source if price else "", reviewed=price.reviewed if price else "")
 
@@ -778,7 +784,7 @@ def price_repairs(groups):
             days = [d for d, b, c in row.gaps if (b, c) == (reason, unit)]
             key = provider, model, unit, reason
             day, requests = missing.get(key, (min(days), 0))
-            missing[key] = min(day, *days), requests + row.gap_requests
+            missing[key] = min(day, *days), requests + row.gap_requests[reason, unit]
     if not missing:
         return ""
     repairs = []

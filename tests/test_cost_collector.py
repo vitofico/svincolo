@@ -81,6 +81,25 @@ class CollectorTest(unittest.TestCase):
         self.db = collector.connect(self.database)
         self.addCleanup(self.db.close)
 
+    def test_log_gaps_and_malformed_prefix(self):
+        api = FakeAPI()
+        api.current = b"bad-date " + line("one").split(b" ", 1)[1]
+        collector.collect(self.db, api)
+        self.assertEqual(self.db.execute("SELECT request_id FROM usage").fetchone(), ("one",))
+        api.restart = 3
+        collector.collect(self.db, api)
+        self.assertIn("skipped container logs", collector.open_issues(self.db, datetime.now(timezone.utc)))
+
+    def test_issue_dates_follow_occurrences_and_historical_records(self):
+        later = NOW + timedelta(days=40)
+        for day in (NOW, later):
+            collector.ingest(self.db, b'{"event":"native_usage",', day)
+            self.assertTrue(collector.coverage(self.db, day, day + timedelta(seconds=1)))
+        raw = self.directory / "past"
+        raw.write_bytes(line("old", NOW, known_attempts=99).split(b" ", 1)[1])
+        collector.import_logs(self.db, [raw], later)
+        self.assertEqual(sum(collector.coverage(self.db, NOW, NOW + timedelta(seconds=1)).values()), 2)
+
     def test_overlap_restart_replay_and_minimal_storage(self):
         api = FakeAPI()
         api.current = b"startup\n" + line("one")

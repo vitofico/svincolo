@@ -192,27 +192,22 @@ impl NativeUsageEvent {
     pub fn with_request(mut self, body: &[u8]) -> Self {
         if self.surface == Surface::Images {
             #[derive(Deserialize)]
-            struct Options<'a> {
-                size: Option<&'a str>,
-                quality: Option<&'a str>,
+            struct Options {
+                size: Option<String>,
+                quality: Option<String>,
             }
             // Never forward arbitrary strings from the request into usage logs.
             if let Ok(options) = serde_json::from_slice::<Options>(body) {
-                self.image.size = options
-                    .size
-                    .filter(|size| {
-                        size.split_once('x').is_some_and(|(x, y)| {
-                            [x, y].into_iter().all(|n| {
-                                !n.is_empty()
-                                    && n.len() <= 5
-                                    && n.bytes().all(|b| b.is_ascii_digit())
-                            })
+                self.image.size = options.size.filter(|size| {
+                    size.split_once('x').is_some_and(|(x, y)| {
+                        [x, y].into_iter().all(|n| {
+                            !n.is_empty() && n.len() <= 5 && n.bytes().all(|b| b.is_ascii_digit())
                         })
                     })
-                    .map(str::to_owned);
+                });
                 self.image.quality = ["standard", "hd", "low", "medium", "high"]
                     .into_iter()
-                    .find(|q| Some(*q) == options.quality);
+                    .find(|q| Some(*q) == options.quality.as_deref());
             }
         }
         self
@@ -342,6 +337,23 @@ impl Drop for NativeUsageEvent {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn escaped_image_quality() {
+        let data = br#"{"data":[{"url":"url-1"}]}"#;
+        for request in [
+            br#"{"size":"1024x1536","quality":"high"}"#.as_slice(),
+            br#"{"size":"1024x1536","quality":"h\u0069gh"}"#.as_slice(),
+        ] {
+            let mut event =
+                NativeUsageEvent::new(identity(), Surface::Images, None).with_request(request);
+            event.observe(&response(data.len()), &Arc::new(Capacity::default()), 4096);
+            event.feed(data);
+            let (log, _) = event.event();
+            assert_eq!(log["image_count"], 1);
+            assert_eq!(log["image_quality"], "high");
+            assert_eq!(log["image_size"], "1024x1536");
+        }
+    }
     use super::*;
     use axum::body::Body;
 

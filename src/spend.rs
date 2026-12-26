@@ -220,6 +220,7 @@ impl Ledger {
                     amounts: [0, 0],
                     finished: marker.0.clone(),
                 });
+            row.finished = marker.0.clone();
             for (sum, bound) in row.amounts.iter_mut().zip(bounds) {
                 *sum = sum.saturating_add(bound);
             }
@@ -323,6 +324,64 @@ mod tests {
         assert_eq!(
             check(path, "app-a", "local").await.err().unwrap().status,
             StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+    use serde_json::json;
+    #[tokio::test]
+    async fn active_retry_keeps_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let policy = |hard| {
+            std::fs::write(dir.path().join("limits.json"),json!({"app":{"a":{"period":"day","hard":hard,"reserve_micro_usd":6}},"provider":{}}).to_string()).unwrap()
+        };
+        let publish = |used| {
+            std::fs::write(dir.path().join("usage.json"),json!({"recorded_at":now,"periods":{"day":{"start":now-1,"end":now+300,"app":{"a":used},"provider":{}}}}).to_string()).unwrap()
+        };
+        let ledger = Ledger::default();
+        let first = Completion::default();
+        let retry = Completion::default();
+        let next = Completion::default();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        policy(12);
+        publish(0);
+        assert!(
+            ledger
+                .check(dir.path(), "a", "p", "job", &first, deadline)
+                .await
+                .is_ok()
+        );
+        assert!(
+            ledger
+                .check(dir.path(), "a", "p", "job", &retry, deadline)
+                .await
+                .is_ok()
+        );
+        publish(1);
+        assert!(
+            ledger
+                .check(dir.path(), "a", "p", "other", &next, deadline)
+                .await
+                .is_err()
+        );
+        // Simulate first response completed 601 seconds ago, retry still running.
+        first
+            .0
+            .set(std::time::Instant::now() - std::time::Duration::from_secs(601))
+            .unwrap();
+        assert!(retry.0.get().is_none());
+        assert!(
+            ledger
+                .check(dir.path(), "a", "p", "other", &next, deadline)
+                .await
+                .is_err()
         );
     }
 }
