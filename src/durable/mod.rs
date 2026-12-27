@@ -28,12 +28,15 @@ pub(super) struct Job {
     pub id: String,
     pub attempt: i32,
     pub actor: String,
+    pub alternate: Option<String>,
 }
 pub(super) struct Submission<'a> {
     pub parts: &'a Parts,
     pub body: &'a [u8],
     pub caller: &'a Caller,
     pub route: &'a Route,
+    pub alternate: Option<&'a str>,
+    pub fallback: Option<(&'a str, &'a str)>,
     pub model: &'a str,
     pub priority: Priority,
     pub wait: u64,
@@ -43,6 +46,10 @@ pub(super) struct Submission<'a> {
 type Fields = Vec<(String, Vec<u8>)>;
 #[derive(Serialize, Deserialize)]
 struct Message {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fallback: Option<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alternate: Option<String>,
     uri: String,
     headers: Fields,
 }
@@ -128,6 +135,9 @@ impl Store {
 
     pub(super) async fn open(cfg: &Config) -> Result<Option<Arc<Self>>, String> {
         let Some(url) = std::env::var_os("SVINCOLO_DATABASE_URL") else {
+            if !cfg.chat_fallbacks.is_empty() {
+                return Err("chat_fallbacks requires SVINCOLO_DATABASE_URL".into());
+            }
             if cfg
                 .routes
                 .values()
@@ -193,6 +203,10 @@ impl Store {
             s.route.revision.as_bytes().to_vec(),
         ));
         let request = serde_json::to_string(&Message {
+            fallback: s
+                .fallback
+                .map(|(name, rev)| (name.to_owned(), rev.to_owned())),
+            alternate: s.alternate.map(str::to_owned),
             uri: s.parts.uri.path_and_query().ok_or(INVALID)?.to_string(),
             headers,
         })

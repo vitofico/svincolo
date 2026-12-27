@@ -218,7 +218,8 @@ def permits(caller, name):
 
 
 def protected_alias(config, name):
-    return (any(name in caller.get("surface_grants", {}) for caller in config.get("caller", []))
+    pairs = config.get("server", {}).get("chat_fallbacks", {})
+    return (name in pairs.values() or any(name in caller.get("surface_grants", {}) for caller in config.get("caller", []))
             or any(name in contract["routes"] for contract in config.get("contract", [])))
 
 
@@ -298,6 +299,13 @@ def edit(text, action, name, model, inactive=()):
         if model not in targets:
             raise Invalid("Choose an available catalog model for this application.")
         route = copy.deepcopy(targets[model])
+        fallback = config.get("server", {}).get("chat_fallbacks", {}).get(name)
+        if fallback:
+            backup = next(r for r in config["route"] if r["name"] == fallback)
+            providers = {u["name"]: u.get("provider", u["name"]) for u in config.get("upstream", [])}
+            provider = lambda r: providers.get(r["upstream"], r["upstream"])
+            if provider(route) == provider(backup) or route["locality"] != backup["locality"]:
+                raise Invalid("Choose a different provider from the fallback and keep the same locality.")
         route.update(name=name, upstream_model=model)
         marker = f"# svincolo-follow {family}\n" if family else ""
         def serialize():
@@ -617,6 +625,47 @@ def audit(action, target, before, after, outcome):
     print(json.dumps(event), flush=True)
 
 
+# Artificial Analysis Intelligence Index, max effort, 27 Dec 2026.
+# Scores and USD per million tokens apply only to these exact releases.
+BENCHMARK = {
+    "claude-haiku-5-5": (34, "0.10", "0.50"),
+    "gpt-6-luna": (24, "0.10", "0.50"),
+    "gpt-6.2-sol": (54, "2", "10"),
+    "claude-sonnet-5-6": (59, "2", "10"),
+    "claude-opus-5-6": (65, "4", "20"),
+    "gpt-6.3-astra": (61, "8", "40"),
+}
+TIER_GUIDE = {
+    "low": "Extraction and labels · cost first",
+    "medium": "Summaries and translation · balanced",
+    "high": "Complex analysis · quality first",
+}
+
+
+def tier_details(config, name, route, inactive):
+    if name not in TIERS:
+        return ""
+    purpose = TIER_GUIDE[name]
+    def row(label, model):
+        score = BENCHMARK.get(model)
+        if not score:
+            return f"<p>{label} · {escape(model)} · unrated</p>"
+        slug = model.replace(".", "-")
+        return (f'<p>{label} · {escape(model)}<br><a href="https://artificialanalysis.ai/models/{slug}" '
+                f'rel="noreferrer">AA {score[0]}</a> · ${score[1]} / ${score[2]}</p>')
+
+    backup = config.get("server", {}).get("chat_fallbacks", {}).get(name)
+    other = next((r for r in config["route"] if r["name"] == backup), None)
+    details = "<p>Managed Chat fallback · Off</p>"
+    if other:
+        unavailable = inactive | {u["name"] for u in config.get("upstream", []) if u.get("disabled")}
+        label = "Fallback unavailable" if other["upstream"] in unavailable else "Automatic Chat fallback"
+        details = row(label, other.get("upstream_model", backup))
+    return ('<div style="overflow-wrap:anywhere"><strong>' + purpose + '</strong>'
+            + row("Primary", route["upstream_model"]) + details
+            + '<small>AA Intelligence Index · max effort · USD per million input / output tokens · 27 Dec 2026</small></div>')
+
+
 def page(text, revision, notice="", states=None, *, draft=None, error="", review="", undo=None):
     config = tomllib.loads(text)
     states = states or {}
@@ -691,6 +740,7 @@ def page(text, revision, notice="", states=None, *, draft=None, error="", review
             controls = '<p>Per-API grants or routing contract · edit in configuration</p>'
         card = (f'<section class="route card alias-card"><h2>{escape(name)}</h2>'
                 f'<p class="active-model">{description}</p>{unavailable}'
+                f'{tier_details(config, name, route, inactive)}'
                 f'<p class="alias-scope">Used by {escape(", ".join(callers))}</p>'
                 f'{controls}</section>')
         (shared_cards if name in TIERS else custom_cards).append(card)

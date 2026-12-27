@@ -149,6 +149,7 @@ impl Ledger {
         }
         let mut wait = 0;
         let mut token_stop = false;
+        let mut app_stop = false;
         for (i, cap) in caps.into_iter().enumerate() {
             let Some(cap) = cap else { continue };
             let period = state.periods.get(&cap.period).ok_or_else(unavailable)?;
@@ -187,12 +188,15 @@ impl Ledger {
                     wait = wait.max(30.min(period.end - now));
                 }
             }
+            app_stop |= i == 0 && wait > 0;
         }
         if wait > 0 {
             return Err(Failure {
                 status: StatusCode::PAYMENT_REQUIRED,
                 code: if token_stop {
                     "token_cap_reached"
+                } else if !app_stop {
+                    "provider_spend_cap_reached"
                 } else {
                     "spend_cap_reached"
                 },
@@ -316,6 +320,14 @@ mod tests {
             let error = check(path, caller, provider).await.err().unwrap();
             assert_eq!(error.status, StatusCode::PAYMENT_REQUIRED);
             assert_eq!(error.reached, "false");
+            assert_eq!(
+                error.code,
+                if caller == "soft" {
+                    "provider_spend_cap_reached"
+                } else {
+                    "spend_cap_reached"
+                }
+            );
             assert!(error.retry_after.is_some());
         }
         assert!(check(path, "soft", "local").await.is_ok());

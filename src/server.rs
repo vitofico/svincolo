@@ -562,8 +562,34 @@ async fn dispatch(
     let mut upload_cloud = None;
     // Both prefix admission and full parsing apply identical routing rules.
     // Keep an authorized route for error metadata even on policy rejection.
+    let may_switch = submitting
+        && surface == Surface::Chat
+        && !headers.contains_key("x-svincolo-expect-route-revision")
+        && matches!(
+            single_header(headers, "x-svincolo-no-retry"),
+            Ok(None | Some(b"false"))
+        );
+    let standby = |name: &str| {
+        config
+            .chat_fallbacks
+            .get(name)
+            .filter(|_| may_switch && !config.routes.contains_key(name))
+    };
     let resolve = |name: &str| {
-        let route = config.routes.get(name).ok_or(NO_ROUTE)?;
+        // The caller always authorizes the public model in the original body.
+        // The alternate is internal queue metadata, never a caller header.
+        let destination = if let Some(target) = job
+            .and_then(|j| j.alternate.as_ref())
+            .or_else(|| standby(name))
+        {
+            if surface != Surface::Chat || config.chat_fallbacks.get(name) != Some(target) {
+                return Err(NO_ROUTE);
+            }
+            target.as_str()
+        } else {
+            name
+        };
+        let route = config.routes.get(destination).ok_or(NO_ROUTE)?;
         if caller.is_some_and(|caller| !caller.permits_surface(name, surface)) {
             return Err(Fault::local(
                 403,
@@ -691,6 +717,17 @@ async fn dispatch(
             body: &body,
             caller: caller.unwrap(),
             route,
+            alternate: standby(&model.name).map(String::as_str),
+            fallback: if may_switch && standby(&model.name).is_none() {
+                config.chat_fallbacks.get(&model.name).and_then(|name| {
+                    config
+                        .routes
+                        .get(name)
+                        .map(|r| (name.as_str(), r.revision.as_str()))
+                })
+            } else {
+                None
+            },
             model: &model.name,
             priority,
             wait,
@@ -1565,9 +1602,14 @@ impl Metadata<'_> {
             503 => "overloaded_error",
             _ => "api_error",
         };
+        let code = if fault.code == "provider_spend_cap_reached" {
+            "spend_cap_reached"
+        } else {
+            fault.code
+        };
         let mut body = serde_json::json!({
             "type": "error",
-            "error": { "type": kind, "code": fault.code, "message": fault.message, "param": null },
+            "error": { "type": kind, "code": code, "message": fault.message, "param": null },
             "request_id": self.id,
         });
         if let Some(serde_json::Value::Object(details)) = details {
@@ -1588,6 +1630,12 @@ impl Metadata<'_> {
             headers.insert(header::RETRY_AFTER, fault.retry_after.unwrap_or(1).into());
         }
         self.write_headers(headers, "router", fault.reached);
+        if matches!(
+            fault.code,
+            "upstream_unreachable" | "provider_spend_cap_reached"
+        ) {
+            headers.insert("x-svincolo-failure", HeaderValue::from_static(fault.code));
+        }
         response
     }
 }
@@ -1648,6 +1696,7 @@ discover = true
     #[tokio::test]
     async fn body_budget_stays_reserved_until_the_last_reference_drops() {
         let config = Config {
+            chat_fallbacks: Default::default(),
             listen: "127.0.0.1:0".parse().unwrap(),
             max_in_flight: 1,
             max_connections: 2,

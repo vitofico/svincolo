@@ -42,3 +42,11 @@ effective only when the router accepts a reload.
 The manual **Dashboard browser checks** workflow generates synthetic
 offline pages. To run locally with Playwright and its Chromium installed,
 run `node tests/ui-browser.cjs` from the repository root.
+
+The tier cards show automatic Managed Chat destinations from
+[server.chat_fallbacks](../../docs/durable-jobs.md#automatic-managed-chat-fallback).
+Their [Artificial Analysis](https://artificialanalysis.ai/models) Intelligence
+Index scores at max effort and input/output list prices are a dated snapshot.
+Each score links to the corresponding model page. A different release
+shows as unrated until reviewed. These are public measurements and do not
+predict application quality or the cost of a particular request.

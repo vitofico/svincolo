@@ -25,6 +25,15 @@ class Durable(unittest.TestCase):
         class Mock(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if data["model"] in ("low", "reserve"):
+                    calls.append(data["model"])
+                    status = int(data["messages"][0]["content"]) if data["model"] == "low" else 200
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"id":"mock","model":data["model"],"choices":[{"message":{
+                        "role":"assistant","content":"ok"},"finish_reason":"stop"}]}).encode())
+                    return
                 name = data["input"]
                 calls.append(name)
                 if name == "hold":
@@ -81,15 +90,32 @@ class Durable(unittest.TestCase):
             path = root / str(port)
             path.write_text(f'''version = 1
 [server]
+chat_fallbacks = {{ low = "reserve" }}
 listen = "127.0.0.1:{port}"
 [[upstream]]
 name = "mock{tag}"
 kind = "openai_compatible"
+managed_profile = "prompt"
 base_url = "http://127.0.0.1:{mock.server_port}/v1"
 max_concurrent = 1
 tokens_per_minute = 10000
 queue_limit = 10
 max_wait_ms = 30000
+[[upstream]]
+name = "backup{tag}"
+kind = "openai_compatible"
+managed_profile = "prompt"
+base_url = "http://127.0.0.1:{mock.server_port}/v1"
+[[route]]
+name = "low"
+upstream = "mock{tag}"
+locality = "local"
+surfaces = {{ chat = "managed" }}
+[[route]]
+name = "reserve"
+upstream = "backup{tag}"
+locality = "local"
+surfaces = {{ chat = "managed" }}
 [[route]]
 name = "test"
 upstream = "mock{tag}"
@@ -99,7 +125,8 @@ surfaces = {{ chat = "raw" }}
 [[caller]]
 name = "{name}{tag}"
 key_file = "{name}"
-routes = ["test"]
+routes = ["test", "low"]
+
 durable_queue_limit = 1
 ''' for name in ["alice", "bob"]))
             output = (root / "events").open("ab")
@@ -184,3 +211,33 @@ durable_queue_limit = 1
         stream_path = "/v1/jobs/" + res.headers["x-svincolo-job-id"] + "/result"
         self.assertEqual(request(other, stream_path)[1], b"data: start\n\ndata: [DONE]\n\n")
         self.assertIn("svincolo_durable_mean_wait_seconds", (root / "metrics").read_text())
+
+        def chat(code, actor="alice", **headers):
+            calls.clear()
+            body = json.dumps({"model":"low", "messages":[{"role":"user","content":str(code)}]})
+            return request(port, "/v1/chat/completions", body, actor, **headers)
+
+        self.assertEqual(chat(503, "bob")[0], 200)
+        self.assertEqual(calls, ["low", "reserve"])
+        self.assertEqual(request(port, "/v1/chat/completions",
+            json.dumps({"model":"reserve","messages":[{"role":"user","content":"200"}]}))[0], 403)
+        self.assertEqual(chat(503, **{"X-Svincolo-No-Retry":"true"})[0], 503)
+        self.assertEqual(calls, ["low"])
+        self.assertEqual(chat(400)[0], 400)
+        self.assertEqual(calls, ["low"])
+        status, _, first = chat(200)
+        self.assertEqual(status, 200)
+        self.assertEqual(calls, ["low"])
+        self.assertEqual(chat(503, **{"X-Svincolo-Expect-Route-Revision":first["x-svincolo-route-revision"]})[0],503)
+        self.assertEqual(calls, ["low"])
+        for code in (402, 503, 529, 429):
+            key = {"Idempotency-Key":f"fallback-{code}"}
+            status, body, result = chat(code, **key)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(calls, ["low", "reserve"])
+            self.assertEqual(result["x-svincolo-requested-route"], "low")
+            self.assertEqual(result["x-svincolo-route"], "low")
+            self.assertEqual(result["x-svincolo-upstream-model"], "reserve")
+            self.assertEqual(result["x-svincolo-fallback"], "true")
+            self.assertEqual(chat(code, **key)[1], body)
+            self.assertEqual(calls, [])
