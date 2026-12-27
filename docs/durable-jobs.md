@@ -131,3 +131,33 @@ jobs. Avoid summing identical database gauges from multiple replicas.
 For the integration test, build with `cargo build --locked`, point
 `SVINCOLO_TEST_DATABASE_URL` at a disposable database, then run
 `python3 -B -m unittest discover -s tests -p test_durable.py`.
+
+## Automatic Managed Chat fallback
+
+Set an optional destination per public route in the existing server table.
+For example, where all six named routes are already configured:
+
+```toml
+[server]
+chat_fallbacks = { low = "gpt-6-luna", medium = "claude-sonnet-5-6", high = "gpt-6.3-astra" }
+```
+
+This authorizes sending the original Managed Chat input to the second
+provider for every app allowed to use that alias. Review both providers'
+data handling, prices and output limits before enabling it. Both routes
+must support managed chat, use distinct provider labels and have equal
+locality. Access to the alias does not grant direct access to the other
+model. Remove a mapping to turn it off. This feature requires PostgreSQL.
+
+The worker makes at most one switch on HTTP 402, 429, 503 or 529 from
+the provider, failure to connect, or a provider spending cap. A disabled
+primary can start on the alternate. The alternate must be enabled and
+pass its own admission checks. Queue time counts against the original
+deadline. A primary in rate-limit cooldown can delay admission.
+Each new job starts on the primary if enabled. No health probes run.
+
+Native APIs, explicit route revision pins, no-retry requests, application
+caps, uncertain transport outcomes and failed repair sequences never
+trigger a switch. Responses keep the public route and expose the selected
+provider, model and revision. A switch adds X-Svincolo-Fallback: true.
+Usage events for each dispatch keep separate identifiers.

@@ -85,7 +85,9 @@ fn rebuild(row: &Row) -> Option<Request> {
 }
 
 async fn perform(app: &Arc<App>, store: &Store, row: Row) -> Result<(), Error> {
+    let message = serde_json::from_str::<Message>(row.get("request")).ok();
     let job = Job {
+        alternate: message.as_ref().and_then(|m| m.alternate.clone()),
         id: row.get("id"),
         attempt: row.get("attempts"),
         actor: row.get("actor"),
@@ -100,13 +102,18 @@ async fn perform(app: &Arc<App>, store: &Store, row: Row) -> Result<(), Error> {
             .get("x-svincolo-no-retry")
             .is_some_and(|v| v == "true")
     });
-    drop(row);
+    let pending = message.filter(|m| m.fallback.is_some()).map(|m| (row, m));
     let response = match request {
         Some(request) => dispatch(app.clone(), request, None, Some(&job)).await,
         None => Metadata::new().error(INVALID),
     };
     let status = i32::from(response.status().as_u16());
-    let (parts, body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
+    if job.alternate.is_some() {
+        parts
+            .headers
+            .insert("x-svincolo-fallback", HeaderValue::from_static("true"));
+    }
     let provider = parts
         .headers
         .get("x-svincolo-origin")
@@ -137,7 +144,23 @@ async fn perform(app: &Arc<App>, store: &Store, row: Row) -> Result<(), Error> {
         .get("x-svincolo-attempts")
         .and_then(|v| v.to_str().ok()?.parse::<u8>().ok())
         .is_some_and(|n| n > 1);
+    let unavailable = (provider && matches!(status, 402 | 429 | 503 | 529))
+        || (refused
+            && parts
+                .headers
+                .get("x-svincolo-failure")
+                .is_some_and(|v| v == "upstream_unreachable" || v == "provider_spend_cap_reached"));
     if !no_retry
+        && !repaired
+        && unavailable
+        && attempts < 4
+        && let Some((row, message)) = pending
+        && switch_provider(app, store, &row, message).await?
+    {
+        return Ok(());
+    }
+    if job.alternate.is_none()
+        && !no_retry
         && !repaired
         && attempts < 4
         && ((status == 429 && (provider || refused)) || (status == 503 && refused))
@@ -246,4 +269,91 @@ pub(in crate::server) async fn metrics(app: &App) -> String {
         ));
     }
     out
+}
+
+// Reuse the job, deadline and idempotency fingerprint. Claim and charge the
+// alternate provider through the same admission path as a fresh submission.
+async fn switch_provider(
+    app: &Arc<App>,
+    store: &Store,
+    row: &Row,
+    mut msg: Message,
+) -> Result<bool, Error> {
+    let (name, revision) = msg.fallback.take().unwrap();
+    let snapshot = Arc::clone(&app.current.borrow());
+    let cfg = &snapshot.config;
+    let actor: &str = row.get("actor");
+    let primary: &str = row.get("model");
+    let Some(caller) = cfg.callers.iter().find(|c| c.name == actor) else {
+        return Ok(false);
+    };
+    let Some(route) = cfg.routes.get(&name) else {
+        return Ok(false);
+    };
+    if route.revision != revision
+        || cfg.chat_fallbacks.get(primary) != Some(&name)
+        || !cfg.routes.get(primary).is_some_and(|r| {
+            msg.headers
+                .iter()
+                .any(|(k, v)| k == "x-svincolo-expect-route-revision" && v == r.revision.as_bytes())
+        })
+    {
+        return Ok(false);
+    }
+    msg.alternate = Some(name);
+    msg.headers.retain(|(k, _)| {
+        k != "x-svincolo-expect-route-revision"
+            && k != "anthropic-beta"
+            && k != "anthropic-version"
+            && k != "openai-beta"
+            && k != "x-svincolo-no-retry"
+    });
+    msg.headers.push((
+        "x-svincolo-expect-route-revision".into(),
+        revision.into_bytes(),
+    ));
+    msg.headers
+        .push(("x-svincolo-no-retry".into(), b"true".to_vec()));
+    let request = serde_json::to_string(&msg).unwrap();
+    let payload: &[u8] = row.get("payload");
+    let u = &route.upstream;
+    let tpm = u.tokens_per_minute.map(|v| i64::from(v.get()));
+    let tokens = if tpm.is_some() { estimate(payload) } else { 0 };
+    if tpm.is_some_and(|n| tokens > n) {
+        return Ok(false);
+    }
+    let rpm = u.requests_per_minute.map(|v| i64::from(v.get()));
+    let cap = u.max_concurrent.unwrap_or(cfg.max_in_flight) as i32;
+    let limit = if u.queue_limit == 0 {
+        100
+    } else {
+        u.queue_limit
+    } as i64;
+    let actor_limit = caller
+        .durable_queue_limit
+        .map_or(limit, |n| i64::from(n.get()));
+    let id: &str = row.get("id");
+    let mut db = store.db.lock().await;
+    let tx = db.transaction().await?;
+    tx.batch_execute("SELECT pg_advisory_xact_lock(861017)")
+        .await?;
+    let n = tx
+        .execute(
+            include_str!("fallback.sql"),
+            &[
+                &id,
+                &u.name,
+                &request,
+                &cap,
+                &rpm,
+                &tpm,
+                &tokens,
+                &limit,
+                &actor,
+                &actor_limit,
+            ],
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(n == 1)
 }

@@ -310,3 +310,13 @@ key_file = "openai.key"
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TierPolicyTests(unittest.TestCase):
+    def test_chat_fallback(self):
+        config = '[server]\nchat_fallbacks = {high = "haiku"}\n' + CONFIG
+        self.assertIn("Automatic Chat fallback · haiku", editor.page(config, "1"))
+        self.assertIn("Fallback unavailable", editor.page(config, "1", states={"anthropic":"Key required"}))
+        self.assertIn("Managed Chat fallback · Off", editor.page(CONFIG, "1"))
+        with self.assertRaisesRegex(editor.Invalid, "different provider"):
+            editor.edit(config, "update", "high", "latest/haiku")

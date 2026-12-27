@@ -23,5 +23,5 @@ WITH live AS MATERIALIZED (
  AND state='queued' AND deadline>clock_timestamp() AND ready<=clock_timestamp()
  RETURNING *
 )
-SELECT id,actor,request,payload,upstream,attempts,concurrency,
+SELECT id,actor,model,request,payload,upstream,attempts,concurrency,
  (extract(epoch from statement_timestamp()-created)*1000)::bigint AS elapsed_ms FROM claimed

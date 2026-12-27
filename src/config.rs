@@ -20,6 +20,7 @@ const MAX_NAME_BYTES: usize = 128;
 const MAX_MODEL_ID_BYTES: usize = 256;
 
 pub struct Config {
+    pub chat_fallbacks: HashMap<String, String>,
     pub listen: SocketAddr,
     pub local_only: bool,
     pub max_body_bytes: usize,
@@ -238,6 +239,7 @@ struct FileConfig {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ServerConfig {
+    chat_fallbacks: HashMap<String, String>,
     listen: SocketAddr,
     local_only: bool,
     discover_by_default: bool,
@@ -253,6 +255,7 @@ struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            chat_fallbacks: HashMap::new(),
             listen: SocketAddr::from(([127, 0, 0, 1], 8080)),
             local_only: false,
             discover_by_default: true,
@@ -685,6 +688,20 @@ impl Config {
             );
         }
 
+        for (primary, backup) in &server.chat_fallbacks {
+            if !routes
+                .get(primary)
+                .zip(routes.get(backup))
+                .is_some_and(|(a, b)| {
+                    a.managed.is_some()
+                        && b.managed.is_some()
+                        && a.locality == b.locality
+                        && a.upstream.provider != b.upstream.provider
+                })
+            {
+                return Err("server.chat_fallbacks requires managed chat routes on distinct providers with equal locality".into());
+            }
+        }
         let mut caller_names = HashSet::new();
         let mut all_hashes = HashSet::new();
         let mut callers = Vec::new();
@@ -769,6 +786,7 @@ impl Config {
             contract.validate(&routes, index + 1)?;
         }
         Ok(Self {
+            chat_fallbacks: server.chat_fallbacks,
             listen: server.listen,
             local_only: server.local_only,
             max_body_bytes: server.max_body_bytes,
