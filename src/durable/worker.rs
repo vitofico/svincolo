@@ -68,11 +68,11 @@ async fn claim(store: &Store) -> Result<Option<Row>, Error> {
     Ok(row)
 }
 
-fn rebuild(row: &Row) -> Option<Request> {
-    let msg: Message = serde_json::from_str(row.get("request")).ok()?;
+fn rebuild(row: &Row, msg: &Message) -> Option<Request> {
     let data: Vec<u8> = row.get("payload");
-    let mut request = Request::post(msg.uri).body(Body::from(data)).ok()?;
-    *request.headers_mut() = restore(msg.headers)?;
+    let length = data.len();
+    let mut request = Request::post(&msg.uri).body(Body::from(data)).ok()?;
+    *request.headers_mut() = restore(&msg.headers)?;
     if let Some(timeout) = request.headers_mut().get_mut("x-svincolo-timeout-ms") {
         let ms = timeout.to_str().ok()?.parse::<i64>().ok()?;
         *timeout = ms
@@ -80,10 +80,9 @@ fn rebuild(row: &Row) -> Option<Request> {
             .max(1)
             .into();
     }
-    request.headers_mut().insert(
-        header::CONTENT_LENGTH,
-        row.get::<_, &[u8]>("payload").len().into(),
-    );
+    request
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, length.into());
     Some(request)
 }
 
@@ -99,7 +98,7 @@ async fn perform(app: &Arc<App>, store: &Store, row: Row) -> Result<(), Error> {
     let upstream: String = row.get("upstream");
     let attempts = job.attempt;
     let cap: i32 = row.get("concurrency");
-    let request = rebuild(&row);
+    let request = message.as_ref().and_then(|m| rebuild(&row, m));
     let no_retry = request.as_ref().is_some_and(|r| {
         r.headers()
             .get("x-svincolo-no-retry")

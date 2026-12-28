@@ -97,10 +97,10 @@ impl Store {
                 _ => {}
             }
             if let Some(status) = status {
-                let fields = serde_json::from_str(row.get(2)).map_err(|_| OFFLINE)?;
+                let fields: Fields = serde_json::from_str(row.get(2)).map_err(|_| OFFLINE)?;
                 let mut r = Response::new(self.stream(id));
                 *r.status_mut() = StatusCode::from_u16(status as u16).map_err(|_| OFFLINE)?;
-                *r.headers_mut() = restore(fields).ok_or(OFFLINE)?;
+                *r.headers_mut() = restore(&fields).ok_or(OFFLINE)?;
                 return Ok(r);
             }
             wait(changed, &row, 4, 40).await;

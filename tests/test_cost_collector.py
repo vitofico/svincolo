@@ -209,19 +209,21 @@ class CollectorTest(unittest.TestCase):
         api.current = line("current") + line("last-month", NOW - timedelta(days=30))
         self.assertEqual(collector.collect(self.db, api), [])
         report = self.directory / "index.html"
+        pricing = collector.load_renderer(ROOT / "scripts/cost-report.py")
         rate_path = self.directory / "prices.json"
         rate_path.write_text(json.dumps({"cloud": {"model": {
             "2026-11-01": dict.fromkeys(collector.COUNTS[3:], 2),
         }}}))
-        with patch.multiple(collector, REPORT=report, PRICE_TABLE=rate_path,
-                            RENDERER=ROOT / "scripts/cost-report.py"):
-            collector.render(self.db, NOW)
+        cache = collector.LiveUsage()
+        cache.refresh(self.db, pricing, pricing.read_prices(rate_path), NOW)
+        with patch.object(collector, "REPORT", report):
+            collector.render_cache(cache, pricing, NOW)
             first = report.read_text()
             self.assertIn('<div class="amount">$0.002</div>', first)
             self.assertIn("1 request · 1 attempt", first)
-            rate_path.write_text("invalid prices")
-            with self.assertRaises(collector.subprocess.CalledProcessError):
-                collector.render(self.db, NOW)
+            with (patch.object(pricing, "write_html", side_effect=RuntimeError),
+                  self.assertRaises(RuntimeError)):
+                collector.render_cache(cache, pricing, NOW)
             self.assertEqual(report.read_text(), first)
             self.assertEqual(sorted(path.name for path in self.directory.iterdir()),
                              ["index.html", "prices.json", "usage.sqlite3"])
@@ -230,10 +232,13 @@ class CollectorTest(unittest.TestCase):
         report = self.directory / "index.html"
         report.write_text("<main>Report</main>")
 
-        def fetch(refresh):
+        prices = self.directory / "prices.json"
+        prices.write_text("{}")
+
+        def fetch(refresh, path="/"):
             handler = object.__new__(collector.Handler)
             handler.server = SimpleNamespace(refresh=refresh)
-            handler.path = "/"
+            handler.path = path
             handler.command = "GET"
             handler.wfile = io.BytesIO()
             response = []
@@ -241,7 +246,8 @@ class CollectorTest(unittest.TestCase):
             handler.send_response = response.append
             handler.send_header = headers.__setitem__
             handler.end_headers = lambda: None
-            with patch.multiple(collector, REPORT=report, RENDERER=ROOT / "scripts/cost-report.py"):
+            with patch.multiple(collector, REPORT=report, DATA=self.directory, PRICE_TABLE=prices,
+                                RENDERER=ROOT / "scripts/cost-report.py"):
                 handler.do_GET()
             return response[0], handler.wfile.getvalue().decode(), headers
 
@@ -249,6 +255,13 @@ class CollectorTest(unittest.TestCase):
         ready = fetch(collector.Refresh(now, True))
         self.assertEqual(ready[0], 200)
         self.assertIn("Last refreshed", ready[1])
+        api = FakeAPI()
+        api.current = line("inside") + line("day-after", NOW + timedelta(days=1))
+        self.assertEqual(collector.collect(self.db, api), [])
+        day = NOW.date().isoformat()
+        response, body, _ = fetch(collector.Refresh(now, True), f"/?start={day}&end={day}")
+        self.assertEqual(response, 200)
+        self.assertIn("1 request · 1 attempt", body)
         for refresh in (collector.Refresh(now, False),
                         collector.Refresh(now - collector.STALE_AFTER - timedelta(seconds=1), True)):
             response, body, _ = fetch(refresh)

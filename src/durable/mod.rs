@@ -127,12 +127,12 @@ struct Message {
     headers: Fields,
 }
 
-fn restore(fields: Fields) -> Option<HeaderMap> {
+fn restore(fields: &Fields) -> Option<HeaderMap> {
     let mut headers = HeaderMap::new();
     for (k, v) in fields {
         headers.append(
             HeaderName::from_bytes(k.as_bytes()).ok()?,
-            HeaderValue::from_bytes(&v).ok()?,
+            HeaderValue::from_bytes(v).ok()?,
         );
     }
     Some(headers)
