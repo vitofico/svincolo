@@ -212,6 +212,12 @@ durable_queue_limit = 1
         self.assertEqual(request(other, stream_path)[1], b"data: start\n\ndata: [DONE]\n\n")
         self.assertIn("svincolo_durable_mean_wait_seconds", (root / "metrics").read_text())
 
+        # Waiting readers are woken by the worker. Missing a wake costs a second.
+        begin = time.monotonic()
+        for index in range(10):
+            self.assertEqual(post(port, f"wake-{index}", f"wake-{index}", True)[0], 200)
+        self.assertLess(time.monotonic() - begin, 8)
+
         def chat(code, actor="alice", **headers):
             calls.clear()
             body = json.dumps({"model":"low", "messages":[{"role":"user","content":str(code)}]})

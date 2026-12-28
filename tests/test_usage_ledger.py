@@ -72,7 +72,7 @@ class AccountingTest(unittest.TestCase):
                     usage("bad split", cache_creation_5m_input_tokens=1, cache_creation_1h_input_tokens=0)]:
             with self.assertRaises(ValueError):
                 report.summarize([[json.dumps(row)]], None, {})
-            self.assertIsNone(collector.usage_event(json.dumps(row).encode()))
+            self.assertEqual(collector.ingest(self.db, json.dumps(row).encode(), NOW), "invalid")
 
     def test_upgrade_enriches_only_matching_legacy_projection(self):
         cache = collector.LiveUsage()
@@ -122,7 +122,9 @@ class AccountingTest(unittest.TestCase):
                 e.update(audio_duration_ms=300)
             payload = json.dumps(e)
             decoded = report.decode_event(e)
-            self.assertEqual(collector.usage_event(payload.encode()), decoded)
+            self.assertEqual(collector.ingest(self.db, payload.encode(), NOW), "accepted")
+            stored, = self.db.execute("SELECT event FROM usage WHERE request_id = ?", (str(i),)).fetchone()
+            self.assertEqual(json.loads(stored), decoded)
             self.assertNotIn("discarded", decoded)
             groups, _, _ = report.summarize([[payload]], None, {})
             self.assertEqual(list(groups)[0][-1], surface)

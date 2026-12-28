@@ -859,15 +859,13 @@ async fn dispatch(
                 Ok(outbound) => outbound,
                 Err(fault) => return meta.error(fault),
             };
-            let attempts = native
-                .as_mut()
-                .map_or(&mut meta.attempts, |event| &mut event.attempts);
-            let result = upstream::forward(&target, surface, body, &mut admission, attempts).await;
-            if let Some(event) = &mut native {
-                meta.attempts = event.attempts;
-                if let Ok(response) = &result {
-                    event.observe(response, &app.observation_budget, config.max_buffered_bytes);
-                }
+            let event = native.as_mut().expect("raw requests record native usage");
+            let result =
+                upstream::forward(&target, surface, body, &mut admission, &mut event.attempts)
+                    .await;
+            meta.attempts = event.attempts;
+            if let Ok(response) = &result {
+                event.observe(response, &app.observation_budget, config.max_buffered_bytes);
             }
             match result {
                 Ok(mut response) => {

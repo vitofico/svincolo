@@ -50,7 +50,6 @@ APPEARANCE_HASHES = (
 )
 EVENTS = ("managed_chat_usage", "native_usage")
 EVENT_MARKERS = tuple(f'"{event}"'.encode() for event in EVENTS)
-IDENTIFIERS = ("request_id", "caller", "provider", "upstream_model")
 COUNTS = (
     "timestamp_s", "attempts", "known_attempts", "input_tokens",
     "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens",
@@ -141,14 +140,6 @@ def _normalized(body):
     except (ValueError, RecursionError) as error:
         raise ValueError("invalid JSON usage record") from error
     return load_renderer(RENDERER).decode_event(source)
-
-
-def usage_event(body):
-    """Compatibility adapter for deployments filtering historical logs."""
-    try:
-        return _normalized(body)
-    except ValueError:
-        return None
 
 
 def note_issue(db, kind, start, end, key):
@@ -298,18 +289,6 @@ def render_to(db, start, end, period_args, output):
         events.seek(0)
         subprocess.run([sys.executable, "-B", RENDERER, "--html", *period_args, "--prices", PRICE_TABLE],
                        stdin=events, stdout=output, stderr=subprocess.DEVNULL, check=True, timeout=60)
-
-
-def render(db, now):
-    start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    following = (start + timedelta(days=32)).replace(day=1)
-    with tempfile.NamedTemporaryFile(dir=REPORT.parent, delete=False) as output:
-        temporary = Path(output.name)
-        try:
-            render_to(db, start, following, ["--month", now.strftime("%Y-%m")], output)
-            os.replace(temporary, REPORT)
-        finally:
-            temporary.unlink(missing_ok=True)
 
 
 def daily_totals(pricing, rates, lines):
