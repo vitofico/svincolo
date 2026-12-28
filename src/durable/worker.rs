@@ -16,7 +16,7 @@ pub(in crate::server) async fn run(app: Arc<App>) {
                 }
                 Err(e) => {
                     db_fault(e);
-                    if store.db.lock().await.is_closed() {
+                    if store.db.read().await.is_closed() {
                         break;
                     }
                 }
@@ -26,7 +26,7 @@ pub(in crate::server) async fn run(app: Arc<App>) {
         tokio::select! {
             _ = drain.changed() => break,
             _ = maintenance.tick() => {
-                let db=store.db.lock().await;
+                let db=store.db.read().await;
                 if let Err(e)=db.batch_execute(include_str!("maintenance.sql")).await {
                     db_fault(e);
                 }
@@ -44,7 +44,7 @@ async fn execute(app: Arc<App>, row: Row) {
     let id: String = row.get("id");
     if let Err(e) = perform(&app, store, row).await {
         db_fault(e);
-        let db = store.db.lock().await;
+        let db = store.db.read().await;
         let _ = db
             .execute(
                 "UPDATE sv_jobs SET state='uncertain',finished=now(),payload=NULL,request=NULL
@@ -52,15 +52,18 @@ async fn execute(app: Arc<App>, row: Row) {
                 &[&id],
             )
             .await;
+        store.progress(&id).notify_waiters();
     }
 }
 
 async fn claim(store: &Store) -> Result<Option<Row>, Error> {
-    let mut db = store.db.lock().await;
+    let mut db = store.db.write().await;
     let tx = db.transaction().await?;
-    tx.batch_execute("SELECT pg_advisory_xact_lock(861017)")
+    // Losing a claim in a database crash requeues an unsent job. The send
+    // fence commits durably before any provider call and flushes this too.
+    tx.batch_execute("SELECT pg_advisory_xact_lock(861017); SET LOCAL synchronous_commit=off")
         .await?;
-    let row = tx.query_opt(include_str!("claim.sql"), &[]).await?;
+    let row = tx.query_opt(&store.sql.claim, &[]).await?;
     tx.commit().await?;
     Ok(row)
 }
@@ -130,7 +133,7 @@ async fn perform(app: &Arc<App>, store: &Store, row: Row) -> Result<(), Error> {
         // Keep interval arithmetic within PostgreSQL timestamp range.
         .clamp(0, 9_000_000_000_000);
     if status == 429 && provider {
-        let db = store.db.lock().await;
+        let db = store.db.read().await;
         db.execute(
             "INSERT INTO sv_limits VALUES($1,greatest(1,$2::integer/2),now()+$3::bigint*interval '1 second')
              ON CONFLICT(upstream) DO UPDATE SET capacity=greatest(1,least(sv_limits.capacity,$2)/2),
@@ -166,7 +169,7 @@ async fn perform(app: &Arc<App>, store: &Store, row: Row) -> Result<(), Error> {
         && ((status == 429 && (provider || refused)) || (status == 503 && refused))
     {
         let delay = retry.max(1i64 << (attempts - 1));
-        let db = store.db.lock().await;
+        let db = store.db.read().await;
         let changed=db.execute(
             "UPDATE sv_jobs SET state='queued',sent=false,ready=now()+$2::bigint*interval '1 second'
              WHERE id=$1 AND deadline>now()+$2::bigint*interval '1 second'",
@@ -187,15 +190,14 @@ async fn perform(app: &Arc<App>, store: &Store, row: Row) -> Result<(), Error> {
         .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
         .collect();
     let serialized = serde_json::to_string(&fields).unwrap();
+    let progress = store.progress(id);
     store
         .db
-        .lock()
+        .read()
         .await
-        .execute(
-            "UPDATE sv_jobs SET status=$2,headers=$3 WHERE id=$1",
-            &[id, &status, &serialized],
-        )
+        .execute(&store.sql.head, &[id, &status, &serialized])
         .await?;
+    progress.notify_waiters();
     let mut body = body.into_data_stream();
     let mut seq = 0i32;
     let mut bytes = 0usize;
@@ -222,23 +224,18 @@ async fn perform(app: &Arc<App>, store: &Store, row: Row) -> Result<(), Error> {
         }
         store
             .db
-            .lock()
+            .read()
             .await
-            .execute(
-                "INSERT INTO sv_chunks VALUES($1,$2,$3)",
-                &[id, &seq, &data.as_ref()],
-            )
+            .execute(&store.sql.chunk, &[id, &seq, &data.as_ref()])
             .await?;
+        progress.notify_waiters();
         seq += 1;
     }
-    let db = store.db.lock().await;
-    db.execute(
-        "UPDATE sv_jobs SET state=$2,finished=now(),payload=NULL,request=NULL WHERE id=$1",
-        &[id, &state],
-    )
-    .await?;
+    let db = store.db.read().await;
+    db.execute(&store.sql.finish, &[id, &state]).await?;
+    progress.notify_waiters();
     if state == "completed" {
-        db.execute("UPDATE sv_limits SET capacity=least(capacity+1,$2) WHERE upstream=$1 AND resume_at<=now() AND capacity<$2",&[&upstream,&cap]).await?;
+        db.execute(&store.sql.recover, &[&upstream, &cap]).await?;
     }
     Ok(())
 }
@@ -247,7 +244,7 @@ pub(in crate::server) async fn metrics(app: &App) -> String {
     let Some(store) = &app.store else {
         return String::new();
     };
-    let db = store.db.lock().await;
+    let db = store.db.read().await;
     let Ok(rows) = db.query(include_str!("metrics.sql"), &[]).await else {
         return "svincolo_durable_up 0\n".into();
     };
@@ -333,7 +330,7 @@ async fn switch_provider(
         .durable_queue_limit
         .map_or(limit, |n| i64::from(n.get()));
     let id: &str = row.get("id");
-    let mut db = store.db.lock().await;
+    let mut db = store.db.write().await;
     let tx = db.transaction().await?;
     tx.batch_execute("SELECT pg_advisory_xact_lock(861017)")
         .await?;

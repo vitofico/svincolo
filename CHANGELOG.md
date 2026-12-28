@@ -13,6 +13,11 @@
   fields before restoring the previous release. Preserve the database for
   reconciliation of interrupted provider requests.
 
+- Durable requests and streams reach the caller as soon as the worker records
+  them instead of waiting for the next poll. Streamed chunks no longer force a
+  disk flush each. The completing commit still flushes the whole result, and a
+  database crash before it leaves the job uncertain, as before. No schema change.
+
 ### Operator migration
 
 - Review `[[caller]]` grants before upgrading. An omitted `routes` now grants every configured route, including future additions. An explicit list keeps the previous restriction. For compatibility across older and newer versions use `routes = ["*"]` only when every route is intended.

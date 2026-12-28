@@ -4,8 +4,12 @@ use super::*;
 use axum::http::{HeaderName, request::Parts};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, Notify};
-use tokio_postgres::{Client, Error, NoTls, Row};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, Weak},
+};
+use tokio::sync::{Notify, RwLock};
+use tokio_postgres::{Client, Error, NoTls, Row, Statement};
 
 mod result;
 mod worker;
@@ -21,8 +25,77 @@ pub(super) const OFFLINE: Fault =
 const INVALID: Fault = Fault::local(400, "invalid_job", "Invalid job parameters.");
 const FULL: Fault = Fault::local(429, "queue_full", "Durable queue capacity exhausted.");
 pub(crate) struct Store {
-    db: Mutex<Client>,
+    // Transactions take the write side. Single statements share the read side,
+    // so they pipeline on the connection but can never join a transaction.
+    db: RwLock<Client>,
+    sql: Statements,
     wake: Notify,
+    progress: Mutex<HashMap<String, Weak<Notify>>>,
+}
+// Every request runs these. Preparing them once saves a round trip and a plan.
+struct Statements {
+    count: Statement,
+    submit: Statement,
+    claim: Statement,
+    send: Statement,
+    head: Statement,
+    chunk: Statement,
+    finish: Statement,
+    recover: Statement,
+    status: Statement,
+    next: Statement,
+}
+impl Statements {
+    async fn prepare(db: &Client) -> Result<Self, Error> {
+        // Until a job finishes, losing its head or chunks in a database crash
+        // leaves it uncertain anyway. The finishing commit flushes them all.
+        Ok(Self {
+            count: db
+                .prepare(
+                    "SELECT count(*),count(*) FILTER(WHERE actor=$2)
+             FROM sv_jobs WHERE upstream=$1 AND state='queued' AND deadline>clock_timestamp()",
+                )
+                .await?,
+            submit: db.prepare(include_str!("submit.sql")).await?,
+            claim: db.prepare(include_str!("claim.sql")).await?,
+            send: db.prepare(include_str!("send.sql")).await?,
+            head: db
+                .prepare(
+                    "UPDATE sv_jobs SET status=$2,headers=$3
+             FROM set_config('synchronous_commit','off',true) WHERE id=$1",
+                )
+                .await?,
+            chunk: db
+                .prepare(
+                    "INSERT INTO sv_chunks SELECT $1::text,$2::integer,$3::bytea
+             FROM set_config('synchronous_commit','off',true)",
+                )
+                .await?,
+            finish: db
+                .prepare(
+                    "UPDATE sv_jobs SET state=$2,finished=now(),payload=NULL,request=NULL WHERE id=$1",
+                )
+                .await?,
+            recover: db
+                .prepare(
+                    "UPDATE sv_limits SET capacity=least(capacity+1,$2)
+             WHERE upstream=$1 AND resume_at<=now() AND capacity<$2",
+                )
+                .await?,
+            status: db
+                .prepare(
+                    "SELECT state,status,headers,attempts,worker=pg_backend_pid()
+             FROM sv_jobs WHERE id=$1 AND actor=$2",
+                )
+                .await?,
+            next: db
+                .prepare(
+                    "SELECT state,data,worker=pg_backend_pid()
+             FROM sv_jobs LEFT JOIN sv_chunks ON job=id AND seq=$2 WHERE id=$1",
+                )
+                .await?,
+        })
+    }
 }
 pub(super) struct Job {
     pub id: String,
@@ -88,8 +161,20 @@ fn estimate(body: &[u8]) -> i64 {
 }
 
 impl Store {
+    /// Wakes readers of a job that this process is executing.
+    fn progress(&self, id: &str) -> Arc<Notify> {
+        let mut jobs = self.progress.lock().unwrap();
+        if let Some(notify) = jobs.get(id).and_then(Weak::upgrade) {
+            return notify;
+        }
+        jobs.retain(|_, notify| notify.strong_count() > 0);
+        let notify = Arc::new(Notify::new());
+        jobs.insert(id.to_owned(), Arc::downgrade(&notify));
+        notify
+    }
+
     pub(super) async fn disconnected(&self) {
-        while !self.db.lock().await.is_closed() {
+        while !self.db.read().await.is_closed() {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
@@ -100,13 +185,11 @@ impl Store {
         repair: bool,
     ) -> Result<(), upstream::Failure> {
         let result = async {
-            let mut db = self.db.lock().await;
+            let mut db = self.db.write().await;
             let tx = db.transaction().await?;
             tx.batch_execute("SELECT pg_advisory_xact_lock(861017)")
                 .await?;
-            let n = tx
-                .execute(include_str!("send.sql"), &[&id, &repair])
-                .await?;
+            let n = tx.execute(&self.sql.send, &[&id, &repair]).await?;
             tx.commit().await?;
             Ok::<_, Error>(n)
         }
@@ -163,9 +246,14 @@ impl Store {
         db.batch_execute(include_str!("schema.sql"))
             .await
             .map_err(|_| "durable schema setup failed")?;
+        let sql = Statements::prepare(&db)
+            .await
+            .map_err(|_| "durable statement setup failed")?;
         Ok(Some(Arc::new(Self {
-            db: Mutex::new(db),
+            db: RwLock::new(db),
+            sql,
             wake: Notify::new(),
+            progress: Mutex::default(),
         })))
     }
 
@@ -243,7 +331,7 @@ impl Store {
             0
         };
         let id = Uuid::new_v4().to_string();
-        let mut db = self.db.lock().await;
+        let mut db = self.db.write().await;
         let tx = db.transaction().await.map_err(db_fault)?;
         tx.batch_execute("SELECT pg_advisory_xact_lock(861017)")
             .await
@@ -267,11 +355,7 @@ impl Store {
             return Ok((row.get(0), actor, asynchronous));
         }
         let count = tx
-            .query_one(
-                "SELECT count(*),count(*) FILTER(WHERE actor=$2)
-             FROM sv_jobs WHERE upstream=$1 AND state='queued' AND deadline>clock_timestamp()",
-                &[&u.name, &actor],
-            )
+            .query_one(&self.sql.count, &[&u.name, &actor])
             .await
             .map_err(db_fault)?;
         let limit = if u.queue_limit == 0 {
@@ -287,9 +371,8 @@ impl Store {
         if s.wait == 0 {
             return Err(INVALID);
         }
-        let insert = include_str!("submit.sql");
         tx.execute(
-            insert,
+            &self.sql.submit,
             &[
                 &id,
                 &actor,

@@ -1,5 +1,17 @@
 use super::*;
 use serde_json::json;
+use tokio::sync::futures::Notified;
+
+// The executing process announces every change. Poll briskly only for a job
+// that another replica may be executing.
+async fn wait(changed: Notified<'_>, row: &Row, local: usize, remote_ms: u64) {
+    let fallback = if row.get::<_, Option<bool>>(local) == Some(true) {
+        1000
+    } else {
+        remote_ms
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(fallback), changed).await;
+}
 
 impl Store {
     pub(in crate::server) async fn get(
@@ -33,15 +45,14 @@ impl Store {
         result: bool,
         sync: bool,
     ) -> Result<Response, Fault> {
+        let progress = self.progress(id);
         loop {
+            let changed = progress.notified();
             let row = self
                 .db
-                .lock()
+                .read()
                 .await
-                .query_opt(
-                    "SELECT state,status,headers,attempts FROM sv_jobs WHERE id=$1 AND actor=$2",
-                    &[&id, &actor],
-                )
+                .query_opt(&self.sql.status, &[&id, &actor])
                 .await
                 .map_err(db_fault)?
                 .ok_or(Fault::local(404, "unknown_job", "Job unavailable."))?;
@@ -92,23 +103,31 @@ impl Store {
                 *r.headers_mut() = restore(fields).ok_or(OFFLINE)?;
                 return Ok(r);
             }
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            wait(changed, &row, 4, 40).await;
         }
     }
 
     // Read committed chunks in order, even when the worker is on another replica.
     fn stream(self: &Arc<Self>, id: &str) -> Body {
         Body::from_stream(futures_util::stream::try_unfold(
-            (self.clone(), id.to_owned(), 0i32),
-            |(store, id, seq)| async move {
+            (self.clone(), self.progress(id), id.to_owned(), 0i32),
+            |(store, progress, id, seq)| async move {
                 loop {
-                    let row=store.db.lock().await.query_one("SELECT state,data FROM sv_jobs LEFT JOIN sv_chunks ON job=id AND seq=$2 WHERE id=$1",&[&id,&seq]).await.map_err(io::Error::other)?;
+                    let changed = progress.notified();
+                    let row = store
+                        .db
+                        .read()
+                        .await
+                        .query_one(&store.sql.next, &[&id, &seq])
+                        .await
+                        .map_err(io::Error::other)?;
                     if let Some(data) = row.get::<_, Option<Vec<u8>>>(1) {
-                        return Ok(Some((Bytes::from(data), (store, id, seq + 1))));
+                        drop(changed);
+                        return Ok(Some((Bytes::from(data), (store, progress, id, seq + 1))));
                     }
                     match row.get::<_, &str>(0) {
                         "completed" | "failed" => return Ok(None),
-                        "running" => tokio::time::sleep(Duration::from_millis(30)).await,
+                        "running" => wait(changed, &row, 2, 30).await,
                         _ => return Err(io::Error::other("job interrupted")),
                     }
                 }
