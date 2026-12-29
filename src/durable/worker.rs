@@ -11,6 +11,8 @@ type Executing = HashMap<task::Id, String>;
 
 /// The longest wait before looking for jobs and slots of other replicas.
 const CLAIM_PAUSE: Duration = Duration::from_secs(1);
+/// The shortest one, as every charge of a busy minute can end a rate window.
+const CLAIM_REST: Duration = Duration::from_millis(100);
 /// How often a stream may store what arrived, and the size that never waits.
 const STORE_INTERVAL: Duration = Duration::from_millis(25);
 const STORE_BYTES: usize = 64 * 1024;
@@ -250,7 +252,7 @@ async fn claim(store: &Store) -> Result<Claim, Error> {
     let row = tx.query_one(&store.sql.claim, &[]).await?;
     tx.commit().await?;
     Ok(match row.get::<_, Option<i64>>("pause_ms") {
-        Some(ms) => Claim::Idle(Duration::from_millis(ms as u64).min(CLAIM_PAUSE)),
+        Some(ms) => Claim::Idle(Duration::from_millis(ms as u64).clamp(CLAIM_REST, CLAIM_PAUSE)),
         None => Claim::Job(row),
     })
 }
@@ -455,7 +457,6 @@ async fn perform(app: &Arc<App>, store: &Store, row: Row) -> Result<(), Error> {
         if pending.is_empty() {
             continue;
         }
-        store_at = Instant::now() + STORE_INTERVAL;
         store
             .shared()
             .await
@@ -464,6 +465,8 @@ async fn perform(app: &Arc<App>, store: &Store, row: Row) -> Result<(), Error> {
         progress.notify_waiters();
         pending.clear();
         seq += 1;
+        // Counted from here, so that a slow database gets fewer, larger rows.
+        store_at = Instant::now() + STORE_INTERVAL;
     }
     let db = store.shared().await;
     db.execute(&store.sql.finish, &[id, &state]).await?;

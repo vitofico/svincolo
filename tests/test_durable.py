@@ -428,12 +428,12 @@ key_file = "{name}"
             ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", DATABASE, "-c", query],
             check=True, capture_output=True, text=True).stdout.strip()
 
-    def trigger(self, event, action):
-        """Runs action in every sv_jobs row change to stage a race or a fault."""
+    def trigger(self, event, action, table="sv_jobs"):
+        """Runs action in every row change to stage a race or a fault."""
         name = "sv_test_" + uuid.uuid4().hex
         self.sql(f"""CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN {action} RETURN coalesce(NEW,OLD); END $$;
-            CREATE TRIGGER {name} BEFORE {event} ON sv_jobs FOR EACH ROW EXECUTE FUNCTION {name}()""")
+            CREATE TRIGGER {name} BEFORE {event} ON {table} FOR EACH ROW EXECUTE FUNCTION {name}()""")
         remove = f"DROP FUNCTION IF EXISTS {name}() CASCADE"
         self.addCleanup(self.sql, remove)
         return remove
@@ -629,6 +629,17 @@ key_file = "{name}"
         expected = b"".join(b"" if 1000 <= n <= 1300 else b"%d" % n * 300_000 if n < 10 else b"%d," % n
                             for n in range(2001))
         self.assertEqual(self.request(port, f"/v1/jobs/{old}/result")[1], expected)
+
+    def test_slow_databases_store_fewer_rows(self):
+        self.pieces = [f"data: {n}\n\n".encode() for n in range(500)]
+        self.released = threading.Event()
+        self.released.set()
+        port, _ = self.launch(self.config())
+        self.trigger("INSERT", "PERFORM pg_sleep(0.04);", "sv_chunks")
+        status, body, headers = self.post(port, "pieces")
+        self.assertEqual((status, body), (200, b"".join(self.pieces)))
+        rows = self.sql(f"SELECT count(*) FROM sv_chunks WHERE job='{headers['x-svincolo-job-id']}'")
+        self.assertLess(int(rows), 50)
 
     def test_idle_workers_rarely_ask_and_miss_nothing(self):
         config = self.config("requests_per_minute = 1")
