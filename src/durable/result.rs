@@ -2,15 +2,21 @@ use super::*;
 use serde_json::json;
 use tokio::sync::futures::Notified;
 
-// The executing process announces every change. Poll briskly only for a job
-// that another replica may be executing.
-async fn wait(changed: Notified<'_>, row: &Row, local: usize, remote_ms: u64) {
-    let fallback = if row.get::<_, Option<bool>>(local) == Some(true) {
-        1000
-    } else {
-        remote_ms
-    };
-    let _ = tokio::time::timeout(Duration::from_millis(fallback), changed).await;
+// The executing process announces every change. Another replica cannot, so ask
+// again for its jobs, soon after the last news and then less often.
+struct Pace(u64);
+impl Pace {
+    const NEW: Self = Self(30);
+
+    async fn wait(&mut self, changed: Notified<'_>, state: &str, local: Option<bool>) {
+        let pause = match (state, local) {
+            ("queued", _) => self.0.min(500),
+            (_, Some(true)) => 1000,
+            _ => self.0.min(100),
+        };
+        self.0 = (self.0 * 2).min(500);
+        let _ = tokio::time::timeout(Duration::from_millis(pause), changed).await;
+    }
 }
 
 impl Store {
@@ -53,6 +59,8 @@ impl Store {
         meta: &mut Metadata<'_>,
     ) -> Result<Response, Fault> {
         let progress = self.progress(id);
+        let mut drain = drain.clone();
+        let mut pace = Pace::NEW;
         loop {
             let changed = progress.notified();
             let row = self
@@ -124,7 +132,10 @@ impl Store {
                 *r.headers_mut() = restore(&fields).ok_or(OFFLINE)?;
                 return Ok(r);
             }
-            wait(changed, &row, 4, 40).await;
+            tokio::select! {
+                () = pace.wait(changed, state, row.get(4)) => {},
+                _ = drain.wait_for(|draining| *draining), if state == "queued" => {},
+            }
         }
     }
 
@@ -132,23 +143,32 @@ impl Store {
     fn stream(self: &Arc<Self>, id: &str, own_error: bool) -> Body {
         Body::from_stream(futures_util::stream::try_unfold(
             (self.clone(), self.progress(id), id.to_owned(), 0i32),
-            move |(store, progress, id, seq)| async move {
+            move |(store, progress, id, mut seq)| async move {
+                let mut pace = Pace::NEW;
                 loop {
                     let changed = progress.notified();
-                    let row = store
+                    let rows = store
                         .shared()
                         .await
-                        .query_one(&store.sql.next, &[&id, &seq])
+                        .query(&store.sql.next, &[&id, &seq])
                         .await
                         .map_err(io::Error::other)?;
-                    if let Some(data) = row.get::<_, Option<Vec<u8>>>(1) {
+                    let chunks: Vec<&[u8]> = rows.iter().filter_map(|row| row.get(1)).collect();
+                    if !chunks.is_empty() {
                         drop(changed);
-                        return Ok(Some((Bytes::from(data), (store, progress, id, seq + 1))));
+                        seq += chunks.len() as i32;
+                        return Ok(Some((
+                            Bytes::from(chunks.concat()),
+                            (store, progress, id, seq),
+                        )));
                     }
-                    match row.get::<_, &str>(0) {
+                    let row = rows
+                        .first()
+                        .ok_or_else(|| io::Error::other("job removed"))?;
+                    match row.get(0) {
                         "completed" | "failed" => return Ok(None),
                         "uncertain" if own_error && seq > 0 => return Ok(None),
-                        "running" => wait(changed, &row, 2, 30).await,
+                        "running" => pace.wait(changed, "running", row.get(2)).await,
                         _ => return Err(io::Error::other("job interrupted")),
                     }
                 }

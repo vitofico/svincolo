@@ -595,14 +595,6 @@ def usd(row):
     return f'<span title="${decimal_text(value)}">{text}</span>'
 
 
-def coverage(row):
-    if not row.attempts:
-        return '<span class="status">No attempts recorded</span>'
-    if row.unknown_usage_attempts or row.unpriced_attempts:
-        return '<span class="status partial">Partial estimate</span>'
-    return '<span class="status">Usage and prices recorded</span>'
-
-
 def gaps(row):
     return (f"{row.unknown_usage_attempts:,} missing usage · "
             f"{row.unpriced_attempts:,} unpriced")

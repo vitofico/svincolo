@@ -44,6 +44,16 @@
 - Startup fails after ten seconds without an answer from the database and stops
   on SIGTERM. Reloads that need a database are rejected when it is not open.
 - The [OpenAPI document](docs/tools-openapi.json) describes asynchronous jobs.
+- Long streamed answers are no longer cut after 65,536 pieces. Fast streams
+  store the pieces of up to 25 ms together. The first piece is still sent at
+  once, and only the 64 MiB limit remains. Results stored by earlier releases
+  replay unchanged, and those releases can read new ones.
+- An idle replica looks for jobs once a second instead of ten times, and
+  callers waiting in a queue cost about a tenth of the queries. Jobs of other
+  replicas can start up to a second later. Fetching a stored result again takes
+  one query per 256 chunks or 256 KiB.
+- The `svincolo_durable_*` gauges are refreshed every 15 seconds. The other
+  metrics still change every second.
 
 ### Managed chat, usage records and connections
 
@@ -70,6 +80,8 @@
   streams no longer exhaust the observation memory. This too can make spending
   count toward caps that was unknown before.
 - Requests cut by a shutdown keep their usage records.
+- Streamed pieces leave without waiting for the client's acknowledgement, which
+  could hold one back for about 40 ms.
 - A background request keeps its age when it queues again after its upload. A
   spending snapshot up to five seconds ahead of the router's clock is accepted.
 

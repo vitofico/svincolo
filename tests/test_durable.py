@@ -55,8 +55,8 @@ class Gateway(unittest.TestCase):
         self.addCleanup(errors.close)
         process = subprocess.Popen(
             command(path), stdout=output, stderr=errors,
-            env=dict(os.environ, SVINCOLO_DATABASE_URL=DATABASE,
-                     SVINCOLO_METRICS_FILE=str(self.root / "metrics"), **env))
+            env={**os.environ, "SVINCOLO_DATABASE_URL": DATABASE,
+                 "SVINCOLO_METRICS_FILE": str(self.root / "metrics"), **env})
         self.addCleanup(process.wait)
         self.addCleanup(process.kill)
         for _ in range(100):
@@ -335,6 +335,8 @@ class Policy(Gateway):
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 name = data.get("input", data["model"])
                 test.calls.append(name)
+                if name == "pieces":
+                    return self.stream_pieces()
                 if test.barrier:
                     test.barrier.wait(10)
                 steps = test.script.get(name)
@@ -352,6 +354,19 @@ class Policy(Gateway):
                     self.wfile.write(body)
                 except OSError:
                     pass
+
+            def stream_pieces(self):
+                """Sends one piece, waits, then sends the rest as fast as it can."""
+                self.protocol_version = "HTTP/1.1"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for part in [test.pieces[:1], test.pieces[1:]]:
+                    self.wfile.write(b"".join(b"%x\r\n%s\r\n" % (len(p), p) for p in part))
+                    self.wfile.flush()
+                    test.released.wait(10)
+                self.wfile.write(b"0\r\n\r\n")
 
             def log_message(self, format, *args):
                 pass
@@ -413,12 +428,12 @@ key_file = "{name}"
             ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", DATABASE, "-c", query],
             check=True, capture_output=True, text=True).stdout.strip()
 
-    def trigger(self, event, action):
-        """Runs action in every sv_jobs row change to stage a race or a fault."""
+    def trigger(self, event, action, table="sv_jobs"):
+        """Runs action in every row change to stage a race or a fault."""
         name = "sv_test_" + uuid.uuid4().hex
         self.sql(f"""CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN {action} RETURN coalesce(NEW,OLD); END $$;
-            CREATE TRIGGER {name} BEFORE {event} ON sv_jobs FOR EACH ROW EXECUTE FUNCTION {name}()""")
+            CREATE TRIGGER {name} BEFORE {event} ON {table} FOR EACH ROW EXECUTE FUNCTION {name}()""")
         remove = f"DROP FUNCTION IF EXISTS {name}() CASCADE"
         self.addCleanup(self.sql, remove)
         return remove
@@ -554,14 +569,21 @@ key_file = "{name}"
             if '"queue_full"' in line]) == 2 and rows)
         self.assertEqual(refused, ["caller_queue_slots", "queue_slots"])
 
-        def gauge(name):
-            for line in (self.root / "metrics").read_text().splitlines():
-                if line.startswith(f"svincolo_durable_{name}{{") and "main" + self.tag in line:
-                    return float(line.split()[-1])
-        self.eventually(lambda: (gauge("oldest_queued_seconds") or 0) > 1)
-        self.eventually(lambda: gauge("completed") == 4, 10)
-        self.assertEqual((gauge("failed"), gauge("oldest_queued_seconds")), (1, 0))
-        self.assertIsNone(gauge("capacity"))
+        def gauges():
+            """The shared gauges as a gateway that just started reports them."""
+            path = self.root / uuid.uuid4().hex
+            _, observer = self.launch(self.config(), SVINCOLO_METRICS_FILE=str(path))
+            lines = self.eventually(lambda: path.exists() and path.read_text()).splitlines()
+            observer.kill()
+            return {line.split("{")[0].removeprefix("svincolo_durable_"): float(line.split()[-1])
+                    for line in lines if line.startswith("svincolo_durable_") and "main" + self.tag in line}
+        time.sleep(1.1)
+        self.assertGreater(gauges()["oldest_queued_seconds"], 1)
+        self.eventually(lambda: self.sql(
+            f"SELECT count(*) FROM sv_jobs WHERE state='completed' AND upstream='main{self.tag}'") == "4", 10)
+        idle = gauges()
+        self.assertEqual((idle["completed"], idle["failed"], idle["oldest_queued_seconds"]), (4, 1, 0))
+        self.assertNotIn("capacity", idle)
 
         # A pollable delay, then a pause that outlasts every deadline.
         self.script = {"later": [(429, 0, {"Retry-After": "20"})]}
@@ -570,12 +592,87 @@ key_file = "{name}"
         delay = self.eventually(lambda: int(
             self.request(port, location)[2]["Retry-After"]) > 1 and self.request(port, location))
         self.assertIn(int(delay[2]["Retry-After"]), range(15, 21))
-        self.eventually(lambda: (gauge("cooldown_seconds") or 0) > 10 and gauge("capacity") == 1)
+        paused = gauges()
+        self.assertGreater(paused["cooldown_seconds"], 10)
+        self.assertEqual(paused["capacity"], 1)
         begin = time.monotonic()
         refused = self.post(port, "impossible", "bob", **{"x-svincolo-max-wait-ms": "5000"})
         self.assertEqual(self.code(refused), (429, "upstream_cooldown"))
         self.assertIn(int(refused[2]["Retry-After"]), range(10, 21))
         self.assertLess(time.monotonic() - begin, 1)
+
+    def test_long_streams_complete_and_start_at_once(self):
+        self.pieces = [f"data: {n}\n\n".encode() for n in range(70_000)]
+        self.released = threading.Event()
+        whole = b"".join(self.pieces)
+        port, _ = self.launch(self.config())
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        self.addCleanup(conn.close)
+        conn.request("POST", "/v1/chat/completions", json.dumps({"model": "test", "input": "pieces"}),
+                     {"Authorization": "Bearer alice" + self.tag, "Content-Type": "application/json"})
+        response = conn.getresponse()
+        self.assertEqual(response.readline(), b"data: 0\n")
+        self.released.set()
+        self.assertEqual(b"data: 0\n" + response.read(), whole)
+        job = response.headers["x-svincolo-job-id"]
+        self.assertEqual(self.sql(f"SELECT state FROM sv_jobs WHERE id='{job}'"), "completed")
+        self.assertEqual(self.request(port, f"/v1/jobs/{job}/result")[1], whole)
+
+        # The previous release stored a row per piece, and also empty or large ones.
+        old = "old-" + self.tag
+        columns = "actor,fingerprint,upstream,model,deadline,promote,concurrency,actor_cap,tokens,status,headers"
+        self.sql(f"""INSERT INTO sv_jobs(id,state,finished,{columns})
+            SELECT '{old}','completed',now(),{columns} FROM sv_jobs WHERE id='{job}';
+            INSERT INTO sv_chunks SELECT '{old}',n,CASE WHEN n BETWEEN 1000 AND 1300 THEN ''::bytea
+             WHEN n<10 THEN convert_to(repeat(n::text,300000),'UTF8') ELSE convert_to(n||',','UTF8') END
+             FROM generate_series(0,2000) n""")
+        expected = b"".join(b"" if 1000 <= n <= 1300 else b"%d" % n * 300_000 if n < 10 else b"%d," % n
+                            for n in range(2001))
+        self.assertEqual(self.request(port, f"/v1/jobs/{old}/result")[1], expected)
+
+    def test_slow_databases_store_fewer_rows(self):
+        self.pieces = [f"data: {n}\n\n".encode() for n in range(500)]
+        self.released = threading.Event()
+        self.released.set()
+        port, _ = self.launch(self.config())
+        self.trigger("INSERT", "PERFORM pg_sleep(0.04);", "sv_chunks")
+        status, body, headers = self.post(port, "pieces")
+        self.assertEqual((status, body), (200, b"".join(self.pieces)))
+        rows = self.sql(f"SELECT count(*) FROM sv_chunks WHERE job='{headers['x-svincolo-job-id']}'")
+        self.assertLess(int(rows), 50)
+
+    def test_idle_workers_rarely_ask_and_miss_nothing(self):
+        config = self.config("requests_per_minute = 1")
+        port, process = self.launch(config)
+        self.assertEqual(self.post(port, "first")[0], 200)
+
+        def transactions():
+            return int(self.sql("SELECT xact_commit FROM pg_stat_database WHERE datname=current_database()"))
+        time.sleep(1.5)  # Sessions report their counts with a delay.
+        begin = transactions()
+        time.sleep(4)
+        self.assertLess(transactions() - begin, 45)
+
+        # The shared rate window moves on without any announcement. A new
+        # process has not spent its own allowance.
+        process.kill()
+        port, _ = self.launch(config)
+        self.sql(f"""UPDATE sv_charges SET at=clock_timestamp()-interval '57.6 seconds'
+            WHERE upstream='main{self.tag}'""")
+        begin = time.monotonic()
+        self.assertEqual(self.post(port, "second")[0], 200)
+        self.assertTrue(2 < time.monotonic() - begin < 3)
+
+        # Another replica queues a job without any announcement here.
+        self.sql(f"DELETE FROM sv_charges WHERE upstream='main{self.tag}'")
+        first = self.sql(f"SELECT id FROM sv_jobs WHERE upstream='main{self.tag}' LIMIT 1")
+        columns = "actor,fingerprint,upstream,model,promote,concurrency,actor_cap,tokens"
+        self.sql(f"""INSERT INTO sv_jobs(id,deadline,request,payload,{columns}) SELECT 'foreign-{self.tag}',
+            now()+interval '1 minute','{{}}','',{columns} FROM sv_jobs WHERE id='{first}'""")
+        begin = time.monotonic()
+        self.eventually(lambda: self.sql(
+            f"SELECT started IS NOT NULL FROM sv_jobs WHERE id='foreign-{self.tag}'") == "t")
+        self.assertLess(time.monotonic() - begin, 1.5)
 
     def test_unsendable_managed_requests_never_queue(self):
         port, _ = self.launch(self.config("max_concurrent = 1"))

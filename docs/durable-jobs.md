@@ -68,17 +68,19 @@ counts toward the deadline. Size this interval to cover expected restart times.
 
 Interactive requests run first. Background work joins that priority after five
 seconds by default. Ties favor callers with fewer running jobs on the upstream,
-then older submissions. Each configured concurrency limit applies across
-replicas. Unset caps default to the server's max_in_flight. Per-process upload,
-burst and dispatch limits still apply. The shared scheduler applies rolling
-60-second request and estimated token budgets. The token estimate uses one token
-per four request bytes rounded up plus the largest declared output limit times
-n. This approximation is especially coarse for binary uploads and requests
-without output limits. A request estimated above the whole minute's budget
-returns 413 `token_limit`. Each retry, provider switch or managed repair consumes
-another upstream allowance. The caller pays for one request per job. Limits are
-recorded at submission. Workers recheck route revision, caller grants and
-locality before forwarding. Keep policies aligned during rollouts.
+then older submissions. A replica starts its own submissions at once and looks
+once a second for jobs that others could not start. Each configured concurrency
+limit applies across replicas. Unset caps default to the server's
+max_in_flight. Per-process upload, burst and dispatch limits still apply. The
+shared scheduler applies rolling 60-second request and estimated token budgets.
+The token estimate uses one token per four request bytes rounded up plus the
+largest declared output limit times n. This approximation is especially coarse
+for binary uploads and requests without output limits. A request estimated
+above the whole minute's budget returns 413 `token_limit`. Each retry, provider
+switch or managed repair consumes another upstream allowance. The caller pays
+for one request per job. Limits are recorded at submission. Workers recheck
+route revision, caller grants and locality before forwarding. Keep policies
+aligned during rollouts.
 
 ## Submit and retrieve
 
@@ -102,13 +104,15 @@ curl -i -H "Authorization: Bearer $TOKEN" "$GATEWAY/v1/jobs/$ID"
 curl -i -H "Authorization: Bearer $TOKEN" "$GATEWAY/v1/jobs/$ID/result"
 ```
 
-The result endpoint returns 202 while pending, then the original response.
-Omit `Prefer` to wait synchronously and receive the live response with
-`x-svincolo-job-id`. Both modes persist response chunks, including SSE.
-Replay starts at the beginning. Keep responses below 64 MiB and 65,536 chunks.
-Exceeding either cap interrupts the stream. Durable mode retains Content-Type,
-Accept, Anthropic-Version, Anthropic-Beta, OpenAI-Beta, locality, timeout and
-retry preferences. Custom provider headers outside that list are omitted.
+The result endpoint returns 202 while pending, then the original response. Omit
+`Prefer` to wait synchronously and receive the live response with
+`x-svincolo-job-id`. Both modes persist response chunks, including SSE. Pieces
+that arrive within 25 ms of the last stored one share a chunk, so a fast stream
+can reach the caller up to that much later. The first piece never waits. Replay
+starts at the beginning. Keep responses below 64 MiB. Exceeding that cap
+interrupts the stream. Durable mode retains Content-Type, Accept,
+Anthropic-Version, Anthropic-Beta, OpenAI-Beta, locality, timeout and retry
+preferences. Custom provider headers outside that list are omitted.
 
 Reposting with the same key and identical body, path, query, retained headers
 and route revision joins the same job. Changing the response mode is allowed.
@@ -159,7 +163,8 @@ With `SVINCOLO_METRICS_FILE`, monitor the shared `svincolo_durable_queued`,
 `oldest_queued_seconds` and `cooldown_seconds` gauges under the same prefix per
 upstream. `capacity` shows the shared concurrency once a provider has asked for
 a pause. Alert on the oldest queued age to notice a stuck queue. Counts and mean
-wait through the last claim cover retained jobs. Avoid summing identical
+wait through the last claim cover retained jobs. These gauges are read every 15
+seconds, the rest of the file every second. Avoid summing identical
 database gauges from multiple replicas.
 
 For the integration test, build with `cargo build --locked`, point
