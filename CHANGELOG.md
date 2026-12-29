@@ -128,7 +128,7 @@
   snapshot age is shown once, in seconds, minutes, hours or days.
 - The dashboard cannot be framed by other sites, and links to external sites do
   not send its address. The dashboard and the editor close connections that are
-  silent for 30 seconds. Both stop at once on SIGTERM.
+  silent for 30 seconds. Both stop at once on SIGTERM, after a running save.
 - An invalid price table no longer makes hard caps refuse calls. The running
   collector keeps the last valid rates and shows the problem on the dashboard.
   Repeated keys are now an error, because the second entry replaced the first.

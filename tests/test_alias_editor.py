@@ -623,6 +623,52 @@ runpy.run_path({str(editor.__file__)!r}, run_name="__main__")
                 self.assertEqual(process.wait(2), 0)
                 self.assertEqual(process.stderr.read(), "")
 
+    def test_sigterm_waits_for_a_save_in_progress(self):
+        import hashlib
+        import json
+        import signal
+        import subprocess
+        from urllib.parse import urlencode
+        script = f"""
+import base64, http.server, io, json, runpy, ssl, time, urllib.request
+class Server(http.server.ThreadingHTTPServer):
+    def __init__(self, _, handler):
+        super().__init__(("127.0.0.1", 0), handler)
+        print(self.server_port, flush=True)
+class Opener:
+    def open(self, request, timeout):
+        if request.method == "PATCH":
+            print("saving", flush=True)
+            time.sleep(1)
+        data = {{"svincolo.toml": base64.b64encode({CONFIG!r}.encode()).decode()}}
+        return io.BytesIO(json.dumps({{"metadata": {{"resourceVersion": "1"}}, "data": data}}).encode())
+http.server.ThreadingHTTPServer = Server
+ssl.create_default_context = lambda **_: None
+urllib.request.build_opener = lambda *_: Opener()
+runpy.run_path({str(editor.__file__)!r}, run_name="__main__")
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("ca.crt", "token"):
+                (Path(directory) / name).touch()
+            (Path(directory) / "digest").write_text(hashlib.sha256(b"operator:fixture").hexdigest())
+            env = dict(editor.os.environ, ALIAS_ACCOUNT_DIR=directory, ALIAS_DIGEST_FILE=directory + "/digest",
+                       ALIAS_CALLER="spunto", ALIAS_ORIGIN="http://localhost:8082")
+            with subprocess.Popen([sys.executable, "-B", "-c", script], env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as process:
+                self.addCleanup(process.kill)
+                assert process.stdout is not None and process.stderr is not None
+                connection = http.client.HTTPConnection("127.0.0.1", int(process.stdout.readline()), timeout=5)
+                self.addCleanup(connection.close)
+                form = dict(action="update", name="high", model="latest/haiku", revision="1", confirm="yes")
+                connection.request("POST", editor.PATH, urlencode(form), {
+                    **LOGIN, "Origin": "http://localhost:8082", "Content-Type": "application/x-www-form-urlencoded"})
+                self.assertEqual(process.stdout.readline(), "saving\n")
+                process.send_signal(signal.SIGTERM)
+                self.assertEqual(connection.getresponse().status, 303)
+                self.assertEqual(json.loads(process.stdout.readline())["outcome"], "saved")
+                self.assertEqual(process.wait(2), 0)
+                self.assertEqual(process.stderr.read(), "")
+
     def test_app_token_and_comma_caps_round_trip(self):
         from types import SimpleNamespace
         from unittest.mock import Mock

@@ -1220,7 +1220,12 @@ if __name__ == "__main__":
         for path in (ACCOUNT / "ca.crt", ACCOUNT / "token", DIGEST):
             if not path.is_file() or not os.access(path, os.R_OK):
                 raise SystemExit(f"Editor mount unavailable. Check {path}")
+        def stop(*_):
+            # A save in progress must still reach the audit log and the browser.
+            WRITE_LOCK.acquire(timeout=20)
+            sys.exit(0)
+
         # As PID 1 in a container the default action of SIGTERM would be ignored.
         for number in (signal.SIGTERM, signal.SIGINT):
-            signal.signal(number, lambda *_: sys.exit(0))
+            signal.signal(number, stop)
         ThreadingHTTPServer(("0.0.0.0", 8082), Handler).serve_forever()
