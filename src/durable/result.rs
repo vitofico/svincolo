@@ -25,6 +25,7 @@ impl Store {
             .strip_suffix("/result")
             .map_or((path, sync), |id| (id, true));
         let mut meta = Metadata::new();
+        meta.caller = Some(actor);
         let mut response = match self.read(actor, id, result, sync, drain, &mut meta).await {
             Ok(response) => response,
             // Reading a recorded outcome refuses no request.

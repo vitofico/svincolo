@@ -394,6 +394,11 @@ key_file = "openai.key"
                 self.assertEqual(obj.send.call_args.args[0], 303)
                 self.assertEqual(module.read("limits.json")["app"], {})
                 self.assertNotIn("Caps without a matching", editor.page(CONFIG, "1"))
+                # A router without callers counts and caps every call as "anonymous".
+                module.atomic("limits.json", {"app": {"anonymous": rule}, "provider": {}})
+                html = editor.budget_forms({})
+                self.assertIn("App · anonymous", html)
+                self.assertNotIn("Caps without a matching", html)
 
     def test_app_token_and_comma_caps_round_trip(self):
         from types import SimpleNamespace

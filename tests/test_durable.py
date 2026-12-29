@@ -217,7 +217,8 @@ durable_queue_limit = 1
             status, _, headers = request(port, f"/v1/jobs/{expired}/result", actor="bob")
             self.assertEqual((status, headers["x-svincolo-request-id"]), (429, expired))
         self.assertEqual(rejections(), before)
-        self.assertEqual(len(self.logged("admission_refused", expired)), 1)
+        refusal, = self.logged("admission_refused", expired)
+        self.assertEqual(refusal["caller"], "bob" + tag)
         process.kill()
         process.wait()
         gate.set()
@@ -227,7 +228,8 @@ durable_queue_limit = 1
         self.assertEqual((status, json.loads(body)), (200, {"value": "pending"}))
         self.assertEqual(request(port, path + "/result")[1], body)
         self.assertEqual(request(port, first["Location"] + "/result")[0], 409)
-        lost = self.logged("job_uncertain")
+        # An aborted earlier run can leave jobs in the same database.
+        lost = [row for row in self.logged("job_uncertain") if row["caller"].endswith(tag)]
         self.assertEqual([row["request_id"] for row in lost], [first["x-svincolo-job-id"]])
         self.assertEqual((lost[0]["caller"], lost[0]["upstream"]), ("alice" + tag, "mock" + tag))
         with concurrent.futures.ThreadPoolExecutor(8) as pool:

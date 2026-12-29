@@ -452,7 +452,8 @@ def save_provider_key(config, revision, provider, value):
 
 
 def scopes(config):
-    return {"app": sorted(c["name"] for c in config.get("caller", [])),
+    # Without callers the router accounts for every call as "anonymous".
+    return {"app": sorted(c["name"] for c in config.get("caller", [])) or ["anonymous"],
             "provider": sorted({u.get("provider", u["name"]) for u in config.get("upstream", [])})}
 
 
