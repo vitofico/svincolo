@@ -9,6 +9,11 @@ use tokio_postgres::SimpleQueryMessage;
 /// The job that each running task owns.
 type Executing = HashMap<task::Id, String>;
 
+/// How often a stream may store what arrived, and the size that never waits.
+const STORE_INTERVAL: Duration = Duration::from_millis(25);
+const STORE_BYTES: usize = 64 * 1024;
+const MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
+
 pub(in crate::server) async fn run(app: Arc<App>) {
     let mut tasks = JoinSet::new();
     tokio::select! {
@@ -381,22 +386,41 @@ async fn perform(app: &Arc<App>, store: &Store, row: Row) -> Result<(), Error> {
     } else {
         "failed"
     };
-    while let Some(frame) = body.next().await {
-        let Ok(data) = frame else {
-            state = "uncertain";
-            break;
-        };
-        bytes += data.len();
-        if bytes > 64 * 1024 * 1024 || seq >= 65536 {
-            state = "uncertain";
-            break;
+    // Store a piece at once unless another was stored just before. Pieces of
+    // a fast stream then share a row, and readers only join rows.
+    let mut pending = Vec::new();
+    let mut store_at = Instant::now();
+    let mut open = true;
+    while open {
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(store_at.into()), if !pending.is_empty() => {},
+            frame = body.next() => match frame {
+                Some(Ok(data)) if bytes + data.len() <= MAX_RESULT_BYTES => {
+                    bytes += data.len();
+                    pending.extend_from_slice(&data);
+                    if pending.len() < STORE_BYTES && Instant::now() < store_at {
+                        continue;
+                    }
+                },
+                Some(_) => {
+                    state = "uncertain";
+                    open = false;
+                },
+                None => open = false,
+            },
         }
+        if pending.is_empty() {
+            continue;
+        }
+        store_at = Instant::now() + STORE_INTERVAL;
         store
             .shared()
             .await
-            .execute(&store.sql.chunk, &[id, &seq, &data.as_ref()])
+            .execute(&store.sql.chunk, &[id, &seq, &pending])
             .await?;
         progress.notify_waiters();
+        pending.clear();
         seq += 1;
     }
     let db = store.shared().await;

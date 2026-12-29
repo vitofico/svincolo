@@ -139,8 +139,10 @@ impl Statements {
                 .await?,
             next: db
                 .prepare(
-                    "SELECT state,data,worker=pg_backend_pid()
-             FROM sv_jobs LEFT JOIN sv_chunks ON job=id AND seq=$2 WHERE id=$1",
+                    "SELECT state,data,worker=pg_backend_pid() FROM sv_jobs LEFT JOIN LATERAL (
+              SELECT seq,data,sum(octet_length(data)) OVER(ORDER BY seq)-octet_length(data) AS earlier
+              FROM (SELECT seq,data FROM sv_chunks WHERE job=id AND seq>=$2 ORDER BY seq LIMIT 256) n
+             ) batch ON earlier<262144 WHERE id=$1 ORDER BY seq",
                 )
                 .await?,
         })

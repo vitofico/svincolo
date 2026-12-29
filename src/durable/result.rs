@@ -132,23 +132,31 @@ impl Store {
     fn stream(self: &Arc<Self>, id: &str, own_error: bool) -> Body {
         Body::from_stream(futures_util::stream::try_unfold(
             (self.clone(), self.progress(id), id.to_owned(), 0i32),
-            move |(store, progress, id, seq)| async move {
+            move |(store, progress, id, mut seq)| async move {
                 loop {
                     let changed = progress.notified();
-                    let row = store
+                    let rows = store
                         .shared()
                         .await
-                        .query_one(&store.sql.next, &[&id, &seq])
+                        .query(&store.sql.next, &[&id, &seq])
                         .await
                         .map_err(io::Error::other)?;
-                    if let Some(data) = row.get::<_, Option<Vec<u8>>>(1) {
+                    let chunks: Vec<&[u8]> = rows.iter().filter_map(|row| row.get(1)).collect();
+                    if !chunks.is_empty() {
                         drop(changed);
-                        return Ok(Some((Bytes::from(data), (store, progress, id, seq + 1))));
+                        seq += chunks.len() as i32;
+                        return Ok(Some((
+                            Bytes::from(chunks.concat()),
+                            (store, progress, id, seq),
+                        )));
                     }
-                    match row.get::<_, &str>(0) {
+                    let row = rows
+                        .first()
+                        .ok_or_else(|| io::Error::other("job removed"))?;
+                    match row.get(0) {
                         "completed" | "failed" => return Ok(None),
                         "uncertain" if own_error && seq > 0 => return Ok(None),
-                        "running" => wait(changed, &row, 2, 30).await,
+                        "running" => wait(changed, row, 2, 30).await,
                         _ => return Err(io::Error::other("job interrupted")),
                     }
                 }

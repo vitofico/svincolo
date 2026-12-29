@@ -102,13 +102,15 @@ curl -i -H "Authorization: Bearer $TOKEN" "$GATEWAY/v1/jobs/$ID"
 curl -i -H "Authorization: Bearer $TOKEN" "$GATEWAY/v1/jobs/$ID/result"
 ```
 
-The result endpoint returns 202 while pending, then the original response.
-Omit `Prefer` to wait synchronously and receive the live response with
-`x-svincolo-job-id`. Both modes persist response chunks, including SSE.
-Replay starts at the beginning. Keep responses below 64 MiB and 65,536 chunks.
-Exceeding either cap interrupts the stream. Durable mode retains Content-Type,
-Accept, Anthropic-Version, Anthropic-Beta, OpenAI-Beta, locality, timeout and
-retry preferences. Custom provider headers outside that list are omitted.
+The result endpoint returns 202 while pending, then the original response. Omit
+`Prefer` to wait synchronously and receive the live response with
+`x-svincolo-job-id`. Both modes persist response chunks, including SSE. Pieces
+that arrive within 25 ms of the last stored one share a chunk, so a fast stream
+can reach the caller up to that much later. The first piece never waits. Replay
+starts at the beginning. Keep responses below 64 MiB. Exceeding that cap
+interrupts the stream. Durable mode retains Content-Type, Accept,
+Anthropic-Version, Anthropic-Beta, OpenAI-Beta, locality, timeout and retry
+preferences. Custom provider headers outside that list are omitted.
 
 Reposting with the same key and identical body, path, query, retained headers
 and route revision joins the same job. Changing the response mode is allowed.

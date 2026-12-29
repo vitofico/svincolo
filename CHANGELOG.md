@@ -44,6 +44,11 @@
 - Startup fails after ten seconds without an answer from the database and stops
   on SIGTERM. Reloads that need a database are rejected when it is not open.
 - The [OpenAPI document](docs/tools-openapi.json) describes asynchronous jobs.
+- Long streamed answers are no longer cut after 65,536 pieces. Fast streams
+  store the pieces of up to 25 ms together. The first piece is still sent at
+  once, and only the 64 MiB limit remains. Results stored by earlier releases
+  replay unchanged, and those releases can read new ones.
+- Fetching a stored result again takes one query per 256 chunks or 256 KiB.
 
 ### Managed chat, usage records and connections
 

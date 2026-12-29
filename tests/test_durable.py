@@ -335,6 +335,8 @@ class Policy(Gateway):
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 name = data.get("input", data["model"])
                 test.calls.append(name)
+                if name == "pieces":
+                    return self.stream_pieces()
                 if test.barrier:
                     test.barrier.wait(10)
                 steps = test.script.get(name)
@@ -352,6 +354,19 @@ class Policy(Gateway):
                     self.wfile.write(body)
                 except OSError:
                     pass
+
+            def stream_pieces(self):
+                """Sends one piece, waits, then sends the rest as fast as it can."""
+                self.protocol_version = "HTTP/1.1"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for part in [test.pieces[:1], test.pieces[1:]]:
+                    self.wfile.write(b"".join(b"%x\r\n%s\r\n" % (len(p), p) for p in part))
+                    self.wfile.flush()
+                    test.released.wait(10)
+                self.wfile.write(b"0\r\n\r\n")
 
             def log_message(self, format, *args):
                 pass
@@ -576,6 +591,35 @@ key_file = "{name}"
         self.assertEqual(self.code(refused), (429, "upstream_cooldown"))
         self.assertIn(int(refused[2]["Retry-After"]), range(10, 21))
         self.assertLess(time.monotonic() - begin, 1)
+
+    def test_long_streams_complete_and_start_at_once(self):
+        self.pieces = [f"data: {n}\n\n".encode() for n in range(70_000)]
+        self.released = threading.Event()
+        whole = b"".join(self.pieces)
+        port, _ = self.launch(self.config())
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        self.addCleanup(conn.close)
+        conn.request("POST", "/v1/chat/completions", json.dumps({"model": "test", "input": "pieces"}),
+                     {"Authorization": "Bearer alice" + self.tag, "Content-Type": "application/json"})
+        response = conn.getresponse()
+        self.assertEqual(response.readline(), b"data: 0\n")
+        self.released.set()
+        self.assertEqual(b"data: 0\n" + response.read(), whole)
+        job = response.headers["x-svincolo-job-id"]
+        self.assertEqual(self.sql(f"SELECT state FROM sv_jobs WHERE id='{job}'"), "completed")
+        self.assertEqual(self.request(port, f"/v1/jobs/{job}/result")[1], whole)
+
+        # The previous release stored a row per piece, and also empty or large ones.
+        old = "old-" + self.tag
+        columns = "actor,fingerprint,upstream,model,deadline,promote,concurrency,actor_cap,tokens,status,headers"
+        self.sql(f"""INSERT INTO sv_jobs(id,state,finished,{columns})
+            SELECT '{old}','completed',now(),{columns} FROM sv_jobs WHERE id='{job}';
+            INSERT INTO sv_chunks SELECT '{old}',n,CASE WHEN n BETWEEN 1000 AND 1300 THEN ''::bytea
+             WHEN n<10 THEN convert_to(repeat(n::text,300000),'UTF8') ELSE convert_to(n||',','UTF8') END
+             FROM generate_series(0,2000) n""")
+        expected = b"".join(b"" if 1000 <= n <= 1300 else b"%d" % n * 300_000 if n < 10 else b"%d," % n
+                            for n in range(2001))
+        self.assertEqual(self.request(port, f"/v1/jobs/{old}/result")[1], expected)
 
     def test_unsendable_managed_requests_never_queue(self):
         port, _ = self.launch(self.config("max_concurrent = 1"))
