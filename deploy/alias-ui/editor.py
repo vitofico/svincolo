@@ -20,7 +20,21 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
 
 PATH = "/svincolo/aliases/"
-ORIGINS = set(os.environ.get("ALIAS_ORIGIN", "http://localhost:8082").split(","))
+
+
+def allowed_origins():
+    """Browsers send an origin in lowercase and without a path."""
+    entries = [entry.strip().removesuffix("/").lower()
+               for entry in os.environ.get("ALIAS_ORIGIN", "http://localhost:8082").split(",")]
+    for entry in entries:
+        if not re.fullmatch(r"https?://(\[[0-9a-f:.]+\]|[^\s/?#@:\[\]]+)(:[0-9]{1,5})?", entry):
+            raise SystemExit(f"ALIAS_ORIGIN must list origins like https://host or https://host:port. Check {entry!r}.")
+    return set(entries)
+
+
+ORIGINS = allowed_origins()
+
+
 def k8s_name(variable, default):
     name = os.environ.get(variable, default)
     if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", name):
@@ -202,11 +216,15 @@ class Invalid(ValueError):
     pass
 
 
-def selected_caller(config):
+def caller_name(config):
     callers = config.get("caller", [])
     default = callers[0]["name"] if len(callers) == 1 else "spunto"
-    selected = os.environ.get("ALIAS_CALLER", default)
-    return next((c for c in callers if c["name"] == selected), None)
+    return os.environ.get("ALIAS_CALLER", default)
+
+
+def selected_caller(config):
+    selected = caller_name(config)
+    return next((c for c in config.get("caller", []) if c["name"] == selected), None)
 
 
 def allows_all(caller):
@@ -223,14 +241,17 @@ def protected_alias(config, name):
             or any(name in contract["routes"] for contract in config.get("contract", [])))
 
 
+def fallback_primary(config, name):
+    return name in config.get("server", {}).get("chat_fallbacks", {})
+
+
 def route_index(config, inactive=()):
+    """Without a selected application this covers every route, to be shown and not edited."""
     caller = selected_caller(config)
-    if not caller:
-        return None, {}, {}
     inactive = set(inactive) | {u["name"] for u in config.get("upstream", []) if u.get("disabled")}
-    routes = {r["name"]: r for r in config.get("route", []) if permits(caller, r["name"])}
+    routes = {r["name"]: r for r in config.get("route", []) if not caller or permits(caller, r["name"])}
     targets = {k: r for k, r in routes.items() if "upstream_model" not in r
-               and k not in caller.get("surface_grants", {})
+               and k not in (caller or {}).get("surface_grants", {})
                and r["upstream"] not in inactive and r["surfaces"].get("chat") == "managed"}
     aliases = {k: r for k, r in routes.items() if "upstream_model" in r
                and r["surfaces"].get("chat") == "managed"}
@@ -243,8 +264,14 @@ def replace_section(text, table, name, transform):
                and tomllib.loads(block)[table][0]["name"] == name]
     if len(matches) != 1:
         raise Invalid("The configuration changed. Reload the page.")
-    i = matches[0]
-    blocks[i] = transform(blocks[i])
+    # Comments between this section and the next one are not part of it.
+    lines = blocks[matches[0]].split("\n")
+    end = len(lines)
+    while not lines[end - 1].strip() or lines[end - 1].lstrip().startswith("#"):
+        end -= 1
+    section, rest = "\n".join(lines[:end]), "\n".join(["", *lines[end:]])
+    changed = transform(section).rstrip("\n")
+    blocks[matches[0]] = changed + rest if changed else rest.removeprefix("\n")
     return "".join(blocks)
 
 
@@ -289,6 +316,8 @@ def edit(text, action, name, model, inactive=()):
     if action == "delete":
         if name in TIERS or callers_for(config, name) != [caller["name"]]:
             raise Invalid("Only custom aliases exclusive to this application can be removed here.")
+        if fallback_primary(config, name):
+            raise Invalid("Remove its automatic fallback from server.chat_fallbacks first.")
         config["route"].remove(existing)
         if not allows_all(caller):
             if len(caller["routes"]) <= 1:
@@ -358,11 +387,7 @@ def kubernetes(patch=None, *, availability=False):
             snapshot = (secret["metadata"]["resourceVersion"], text)
             if availability:
                 config = tomllib.loads(text)
-                states = {u["name"]: "Key required" for u in config.get("upstream", [])
-                          if u["name"] in PROVIDERS}
-                for name, file in provider_key_files(config).items():
-                    states[name] = provider_state(data, name, file)
-                return (*snapshot, states)
+                return (*snapshot, provider_states(data, config))
             return snapshot
         return json.load(res)["metadata"]["resourceVersion"]
 
@@ -384,6 +409,22 @@ def provider_key_files(config):
     return key_files
 
 
+def provider_states(data, config):
+    upstreams = [u for u in config.get("upstream", []) if u["name"] in PROVIDERS]
+    if verifier_enabled():
+        states = {u["name"]: "Key required" for u in upstreams}
+        for name, file in provider_key_files(config).items():
+            states[name] = provider_state(data, name, file)
+        return states
+    # Nothing proves a key without the worker. Only a missing one is certain.
+    states = {}
+    for upstream in upstreams:
+        file = upstream.get("key_file")
+        missing = file and "/" not in file and not base64.b64decode(data.get(file, "")).strip()
+        states[upstream["name"]] = "Key required" if missing else "Active · not verified"
+    return states
+
+
 def provider_state(data, provider, filename):
     active = base64.b64decode(data.get(filename, "")).strip()
     proof = base64.b64decode(data.get(provider + ".verified", ""))
@@ -401,6 +442,8 @@ def save_provider_key(config, revision, provider, value):
     filename = provider_key_files(config).get(provider)
     if filename is None:
         raise Invalid("Choose a configured provider.")
+    # The field hides its content, so a space copied with the key cannot be seen.
+    value = value.strip()
     if not re.fullmatch(r"[!-~]{1,1024}", value):
         raise Invalid("Enter a single API key without spaces.")
     return kubernetes([{"op": "test", "path": "/metadata/resourceVersion", "value": revision},
@@ -414,21 +457,26 @@ def scopes(config):
 
 
 def application_status(text):
+    message = "Application status unavailable. Check the router reload log after a save."
     path = os.environ.get("SVINCOLO_STATUS_FILE")
     if path:
         try:
             status = json.loads(Path(path).read_text())
             digest = hashlib.sha256(text.encode()).hexdigest()
             if isinstance(status, dict):
+                attempt = status.get("last_attempt_s")
+                checked = f" Checked at {local_time(attempt)}." if attempt else ""
                 if status.get("rejected_config_sha256") == digest:
-                    return "Configuration rejected. The router is serving its previous snapshot."
+                    reason = escape(str(status.get("rejection_reason") or "not reported")[:300])
+                    return ('<p role="alert">Configuration rejected. The router is serving its previous snapshot. '
+                            f'Reason: {reason}.{checked}</p>')
                 if status.get("applied_config_sha256") == digest:
-                    return "Configuration applied on the reporting router."
-                if status.get("applied_config_sha256"):
-                    return "Configuration pending. Refresh to check the next router reload."
-        except (OSError, ValueError):
+                    message = "Configuration applied on the reporting router." + checked
+                elif status.get("applied_config_sha256"):
+                    message = "Configuration pending. Refresh to check the next router reload." + checked
+        except (OSError, ValueError, TypeError, OverflowError):
             pass
-    return "Application status unavailable. Check the router reload log after a save."
+    return f"<p>{message}</p>"
 
 
 def verifier_enabled():
@@ -440,13 +488,22 @@ def local_time(epoch):
     return f'<time data-local datetime="{value.isoformat()}">{value:%Y-%m-%d %H:%M UTC}</time>'
 
 
+def age(epoch):
+    return datetime.now(timezone.utc).timestamp() - epoch
+
+
 def worker_message():
     if not verifier_enabled():
         return "Verification worker disabled. Rotate the upstream key file directly or configure a catalog worker."
     path = os.environ.get("ALIAS_WORKER_STATUS_FILE")
     if path:
         try:
-            return "Last catalog check " + local_time(int(Path(path).read_text()))
+            checked = int(Path(path).read_text())
+            message = f"Last catalog check {local_time(checked)}."
+            if age(checked) > 3 * 3600:
+                message += ('<span class="route-alert"> The hourly worker looks stopped. '
+                            'Submitted keys will stay pending.</span>')
+            return message
         except (OSError, ValueError, OverflowError):
             pass
     return "The hourly catalog worker verifies changes before activation. Last check unavailable."
@@ -537,6 +594,23 @@ def rollback(text, rev, name, record):
     return text
 
 
+def cap_units(scope):
+    units = [("soft", "Soft USD"), ("hard", "Hard USD")]
+    return units + [("token_soft", "Soft tokens"), ("token_hard", "Hard tokens")] if scope == "app" else units
+
+
+def cap_text(key, value):
+    import spend
+    if key.startswith("token_"):
+        return "" if value is None else str(value)
+    return spend.label(value)
+
+
+def cap_summary(scope, rule):
+    caps = (f"{label} {cap_text(key, rule.get(key)) or 'unlimited'}" for key, label in cap_units(scope))
+    return f'Current {escape(rule.get("period", "month"))} caps · {" · ".join(caps)}'
+
+
 def budget_forms(config, draft=None):
     if not os.environ.get("SVINCOLO_SPEND_DIR"):
         return ""
@@ -564,31 +638,42 @@ def budget_forms(config, draft=None):
                 reset = " · resets " + local_time(window["end"]) if window.get("end") else ""
                 windows.append(f'<p class="window">{p.title()} · ${usage}{extra}{reset}</p>')
             fields = []
-            current = []
-            units = [("soft", "Soft USD"), ("hard", "Hard USD")]
-            if scope == "app":
-                units.extend([("token_soft", "Soft tokens"), ("token_hard", "Hard tokens")])
-            for key, label in units:
-                value = rule.get(key)
+            for key, label in cap_units(scope):
                 tokens = key.startswith("token_")
-                default = (str(value) if value is not None else "") if tokens else spend.label(value)
-                current.append(f"{label} {default or 'unlimited'}")
+                default = cap_text(key, rule.get(key))
                 fields.append(f'<label>{label}<input aria-label="{label} for {scope} {escape(name)}" '
                               f'inputmode="{"numeric" if tokens else "decimal"}" name="{key}" '
                               f'placeholder="Unlimited" value="{escape(saved.get(key, default))}"></label>')
             if matches:
-                windows.append(f'<p>Current {rule.get("period", "month")} caps · {" · ".join(current)}</p>')
+                windows.append(f'<p>{cap_summary(scope, rule)}</p>')
             error = ' aria-describedby="form-error"' if matches else ""
             cards.append(f'<section class="card budget-card"><h3>{scope.title()} · {escape(name)}</h3>'
                          + "".join(windows)
                          + f'<form method="post"{error}>{hidden(action="budget", scope=scope, name=name, revision=version)}'
                          f'<label>Resets each<select name="period">{options}</select></label>'
                          + "".join(fields) + '<button>Save cap</button></form></section>')
+    stale = [(scope, name) for scope, names in scopes(config).items()
+             for name in sorted(policies[scope].keys() - set(names))]
+    if stale:
+        cards.append('<h3>Caps without a matching app or provider</h3><p>These names are not in the router configuration, '
+                     'so their caps stop nothing. A renamed app needs a cap under its new name.</p>')
+    for scope, name in stale:
+        blank = {key: "" for key in ("soft", "hard", *(("token_soft", "token_hard") if scope == "app" else ()))}
+        cards.append(f'<section class="card budget-card"><h3>{scope.title()} · {escape(name)}</h3>'
+                     f'<p>{cap_summary(scope, policies[scope][name])}</p><form method="post">'
+                     + hidden(action="budget", scope=scope, name=name, revision=version, period="month", **blank)
+                     + f'<button>Remove<span class="sr"> caps of {escape(name)}</span></button></form></section>')
+    recorded = ""
+    if "recorded_at" in state:
+        recorded = f'<p>Usage recorded at {local_time(state["recorded_at"])}.</p>'
+        if age(state["recorded_at"]) > 120:
+            recorded += ('<p role="alert">Usage is out of date. '
+                         'Apps with a hard cap are refused until the collector recovers.</p>')
     return ('<h2 id="budgets">Spending caps</h2><p>Recorded USD estimates and token totals reset on UTC calendar boundaries. Weeks start Monday. '
             'Soft caps warn on the dashboard. Hard caps block new calls once recorded usage reaches the limit. '
             'Usage refreshes every 30 seconds. Unpriced charges are excluded. Blank means unlimited. '
             'Enter USD amounts like 0.250001 with a decimal point and no grouping. Enter whole token counts.</p>'
-            + "".join(cards))
+            + recorded + "".join(cards))
 
 
 def prepare_budget(form):
@@ -723,7 +808,7 @@ def page(text, revision, notice="", states=None, *, draft=None, error="", review
         callers = callers_for(config, name)
         remove = ""
         protected = protected_alias(config, name)
-        if not protected and name not in TIERS and caller and callers == [caller["name"]]:
+        if not protected and not fallback_primary(config, name) and name not in TIERS and caller and callers == [caller["name"]]:
             remove = (f'<details class="alias-removal"><summary>Remove alias<span class="sr"> {escape(name)}</span></summary>'
                       f'<form method="post">{fields("delete", name)}'
                       f'<button class="danger">Review removal of {escape(name)}</button></form></details>')
@@ -736,12 +821,14 @@ def page(text, revision, notice="", states=None, *, draft=None, error="", review
         association = ' aria-describedby="form-error"' if editing and error else ""
         controls = (f'<form method="post"{association}>{fields("update", name)}{selector}'
                     f'<button{disabled}>Review destination<span class="sr"> for {escape(name)}</span></button></form>{remove}')
-        if protected:
+        if not caller:
+            controls = ""
+        elif protected:
             controls = '<p>Per-API grants or routing contract · edit in configuration</p>'
         card = (f'<section class="route card alias-card"><h2>{escape(name)}</h2>'
                 f'<p class="active-model">{description}</p>{unavailable}'
                 f'{tier_details(config, name, route, inactive)}'
-                f'<p class="alias-scope">Used by {escape(", ".join(callers))}</p>'
+                f'<p class="alias-scope">Used by {escape(", ".join(callers)) or "no app"}</p>'
                 f'{controls}</section>')
         (shared_cards if name in TIERS else custom_cards).append(card)
     if caller:
@@ -757,7 +844,9 @@ def page(text, revision, notice="", states=None, *, draft=None, error="", review
             context += " No managed destinations are available for this application."
     else:
         create = ""
-        context = "Aliases are read-only. Configure ALIAS_CALLER with an application name to enable editing."
+        apps = ", ".join(c["name"] for c in config.get("caller", [])) or "none"
+        context = (f'Aliases are read-only. ALIAS_CALLER is "{escape(caller_name(config))}", which matches no application. '
+                   f'Available apps: {escape(apps)}.')
     try:
         budgets = budget_forms(config, draft if draft.get("action") == "budget" else None)
     except (OSError, KeyError, ValueError):
@@ -778,7 +867,7 @@ def page(text, revision, notice="", states=None, *, draft=None, error="", review
 <a class="brand" href="{escape(os.environ.get('DASHBOARD_URL', '/'), quote=True)}"><img src="favicon.ico?v=2" alt="">Svincolo dashboard</a>
 {APPEARANCE_CONTROL}</div></header>
 <main><header class="title-lockup"><h1>Model aliases</h1><span class="fork-art" aria-hidden="true"></span></header>{nav}
-{failure}{feedback}{review}<p>{context}</p><p>{application_status(text)}</p>{reverse}
+{failure}{feedback}{review}<p>{context}</p>{application_status(text)}{reverse}
 {create}<div id="aliases" class="alias-grid">{"".join(shared_cards)}{"".join(custom_cards)}</div>{keys_section}{budgets}
 <footer><a href="https://github.com/vitofico/svincolo/blob/main/CHANGELOG.md">What’s new</a></footer>
 </main></body></html>"""
@@ -843,7 +932,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.authorized():
             return
-        if self.headers.get("Origin") not in ORIGINS or self.headers.get_content_type() != "application/x-www-form-urlencoded":
+        origin = self.headers.get("Origin")
+        if origin is not None and origin not in ORIGINS:
+            self.send(403, "The address of this page is not in ALIAS_ORIGIN. Add it to the editor settings to save changes.")
+            return
+        if origin is None or self.headers.get_content_type() != "application/x-www-form-urlencoded":
             self.send(403, "Open the editor to submit this change.")
             return
         try:
@@ -882,10 +975,13 @@ class Handler(BaseHTTPRequestHandler):
             if action == "budget":
                 import spend
                 scope = form["scope"]
-                if name not in scopes(config).get(scope, ()):
+                configured = name in scopes(config).get(scope, ())
+                policies = spend.read("limits.json")
+                cleared = not any(form.get(key) for key, _ in cap_units(scope))
+                if not configured and not (cleared and name in policies.get(scope, {})):
                     raise Invalid("Unknown app or provider.")
                 target = scope + "/" + name
-                before = spend.revision(spend.read("limits.json"))
+                before = spend.revision(policies)
                 if form["revision"] != before:
                     invalid("This policy changed. Compare the current limits before resubmitting.", 409)
                     return
@@ -948,7 +1044,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check"]:
         print(json.dumps({"namespace": NAMESPACE, "secret_name": SECRET_NAME, "account_dir": str(ACCOUNT),
-                          "operator_digest_file": str(DIGEST), "verifier_enabled": verifier_enabled(),
+                          "operator_digest_file": str(DIGEST), "verifier_enabled": verifier_enabled(), "origins": sorted(ORIGINS),
                           "caller": os.environ.get("ALIAS_CALLER")}))
     elif len(sys.argv) > 1:
         raise SystemExit("Usage: editor.py [--check]")

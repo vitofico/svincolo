@@ -1,3 +1,5 @@
+mod anthropic;
+mod diagnostic;
 mod openai;
 
 use crate::config::{Surface, Upstream, valid_anthropic_version};
@@ -95,6 +97,63 @@ impl Failure {
             Self::protocol("unknown")
         }
     }
+}
+
+/// Names why a connection failed. The error text can hold the address.
+fn connect_cause(error: &reqwest::Error) -> &'static str {
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = next {
+        // hyper-util has no other mark for this. Its text is a constant.
+        if error.to_string() == "dns error" {
+            return "dns";
+        }
+        if error.is::<rustls::Error>() {
+            return "tls";
+        }
+        next = error.source();
+        if let Some(error) = error.downcast_ref::<io::Error>() {
+            match error.kind() {
+                io::ErrorKind::ConnectionRefused => return "refused",
+                io::ErrorKind::ConnectionReset => return "reset",
+                io::ErrorKind::TimedOut => return "timeout",
+                _ => {}
+            }
+            // Its source() skips the error that it wraps.
+            if let Some(inner) = error.get_ref() {
+                next = Some(inner);
+            }
+        }
+    }
+    if error.is_timeout() {
+        "timeout"
+    } else {
+        "other"
+    }
+}
+
+/// Ends the body of an answer. The text is all that reaches the reader.
+#[derive(Debug)]
+struct Interrupted {
+    outcome: &'static str,
+    message: &'static str,
+}
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message)
+    }
+}
+impl std::error::Error for Interrupted {}
+
+/// The outcome to report for a body that ended with this error.
+pub fn interruption(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    let mut next = Some(error);
+    while let Some(error) = next {
+        if let Some(cut) = error.downcast_ref::<Interrupted>() {
+            return cut.outcome;
+        }
+        next = error.source();
+    }
+    "read_error"
 }
 
 impl From<RateLimited> for Failure {
@@ -269,7 +328,15 @@ pub async fn forward(
     )
     .await
     .map_err(|_| Failure::timeout("unknown"))?
-    .map_err(Failure::send)?;
+    .map_err(|error| {
+        if error.is_connect() {
+            crate::output::diagnostic(serde_json::json!({
+                "event": "connection_failed", "request_id": request_id, "attempt": *attempts,
+                "provider": upstream.provider, "cause": connect_cause(&error),
+            }));
+        }
+        Failure::send(error)
+    })?;
     let status = upstream_response.status();
     if status.is_redirection() {
         return Err(Failure {
@@ -304,8 +371,13 @@ pub async fn forward(
         streaming_body(upstream_response, stream_deadline, streaming)
     } else {
         let (body, changed) = error_body(&mut upstream_response, finder.as_ref(), deadline).await?;
-        if upstream.provider == "openai" {
-            crate::output::diagnostic(openai::diagnostic(
+        let describe = match upstream.provider.as_str() {
+            "openai" => Some(openai::diagnostic as diagnostic::Describe),
+            "anthropic" => Some(anthropic::diagnostic as diagnostic::Describe),
+            _ => None,
+        };
+        if let Some(describe) = describe {
+            crate::output::diagnostic(describe(
                 request_id,
                 *attempts,
                 status,
@@ -360,6 +432,14 @@ fn relay_headers(source: &HeaderMap, secret: Option<&Finder<'_>>) -> HeaderMap {
                     | "set-cookie2"
                     | "referer"
                     | "forwarded"
+                    | "x-real-ip"
+                    | "x-client-ip"
+                    | "true-client-ip"
+                    | "cf-connecting-ip"
+                    | "cf-connecting-ipv6"
+                    | "cf-ipcountry"
+                    | "via"
+                    | "origin"
                     | "accept-encoding"
                     | "expect"
             ) && !header.starts_with("proxy-")
@@ -388,15 +468,21 @@ fn streaming_body(response: reqwest::Response, deadline: Option<Instant>, stream
     Body::from_stream(stream::unfold(Some(response), move |response| async move {
         let mut response = response?;
         let idle = Instant::now() + STREAM_IDLE_TIMEOUT;
-        let next_deadline = match deadline {
-            Some(d) if streaming => d.min(idle),
-            Some(d) => d,
-            None => idle,
+        let (next_deadline, late) = match deadline {
+            Some(d) if !streaming || d <= idle => (d, "deadline"),
+            _ => (idle, "idle_timeout"),
         };
         match next_chunk(&mut response, next_deadline).await {
             Ok(Some(chunk)) => Some((Ok(chunk), Some(response))),
             Ok(None) => None,
-            Err(failure) => Some((Err(io::Error::other(failure.message)), None)),
+            Err(failure) => {
+                let timed_out = failure.status == StatusCode::GATEWAY_TIMEOUT;
+                let cut = Interrupted {
+                    outcome: if timed_out { late } else { "read_error" },
+                    message: failure.message,
+                };
+                Some((Err(cut), None))
+            }
         }
     }))
 }
@@ -482,6 +568,32 @@ mod tests {
     #[tokio::test]
     async fn client_accepts_the_preconfigured_tls_backend() {
         client(None).unwrap();
+    }
+
+    #[tokio::test]
+    async fn names_the_cause_of_a_failed_connection() {
+        let client = client(None).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        let plain = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let no_tls = plain.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (mut stream, _) = plain.accept().await.unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut stream, b"HTTP/1.1 400 Bad\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut Vec::new()).await;
+        });
+        for (url, cause) in [
+            (format!("http://{closed}/"), "refused"),
+            ("http://svincolo.invalid/".to_owned(), "dns"),
+            (format!("https://{no_tls}/"), "tls"),
+        ] {
+            let error = client.post(url).send().await.unwrap_err();
+            assert!(error.is_connect());
+            assert_eq!(connect_cause(&error), cause, "{error:?}");
+        }
     }
 
     #[test]

@@ -193,10 +193,11 @@ pub async fn reload(
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_error = None;
     loop {
-        tokio::select! {
-            _ = ticks.tick() => {},
-            () = signal.recv() => {},
-        }
+        // Someone who asks for a reload gets an answer in the log each time.
+        let requested = tokio::select! {
+            _ = ticks.tick() => false,
+            () = signal.recv() => true,
+        };
         let files = Arc::clone(&inputs);
         let candidate_path = path.clone();
         let (candidate, digest) = tokio::task::spawn_blocking(move || {
@@ -227,13 +228,16 @@ pub async fn reload(
                     status.record(&path, &inputs, generation, None).await;
                 }
                 last_error = None;
+                if requested {
+                    eprintln!("svincolo: configuration unchanged");
+                }
                 continue;
             }
             Err(error) => {
                 status
                     .record(&path, &inputs, generation, Some((&error, digest)))
                     .await;
-                if last_error.as_ref() != Some(&error) {
+                if requested || last_error.as_ref() != Some(&error) {
                     eprintln!("svincolo: configuration reload rejected: {error}");
                     last_error = Some(error);
                 }

@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import re
 import runpy
+import time
 import tomllib
 import unittest
 from unittest.mock import patch
@@ -81,7 +82,11 @@ base_url = "http://localhost:11434"
                              "key_file": "openai.key"}]}
         with patch.object(editor, "kubernetes") as write:
             editor.save_provider_key(cfg, "v1", "openai", "synthetic")
-            write.assert_called_once_with([
+            editor.save_provider_key(cfg, "v1", "openai", " synthetic \n")
+            self.assertEqual(write.call_args_list[0], write.call_args_list[1])
+            with self.assertRaises(editor.Invalid):
+                editor.save_provider_key(cfg, "v1", "openai", "syn thetic")
+            write.assert_called_with([
                 {"op": "test", "path": "/metadata/resourceVersion", "value": "v1"},
                 {"op": "add", "path": "/data/openai.pending", "value": base64.b64encode(b"synthetic").decode()},
             ])
@@ -94,6 +99,56 @@ base_url = "http://localhost:11434"
         self.assertEqual(editor.provider_state(data, "openai", "openai.key"), "Key required · verification pending")
         data["openai.verified"] = base64.b64encode(editor.hashlib.sha256(key).hexdigest().encode())
         self.assertEqual(editor.provider_state(data, "openai", "openai.key"), "Active · verification pending")
+
+    def test_keys_count_as_present_without_the_verification_worker(self):
+        config = CONFIG + """
+[[upstream]]
+name = "openai"
+base_url = "https://api.openai.com/v1"
+key_file = "openai.key"
+[[upstream]]
+name = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+key_env = "EXAMPLE_KEY"
+"""
+        parsed = tomllib.loads(config)
+        data = {"openai.key": base64.b64encode(b"synthetic").decode()}
+        with patch.dict(editor.os.environ, {"ALIAS_VERIFIER_ENABLED": "0"}):
+            states = editor.provider_states(data, parsed)
+            self.assertEqual(states, dict.fromkeys(("openai", "anthropic"), "Active · not verified"))
+            self.assertNotIn("Current destination unavailable", editor.page(config, "1", states=states))
+            self.assertEqual(editor.provider_states({}, parsed)["openai"], "Key required")
+            self.assertEqual(editor.provider_states({"openai.key": ""}, parsed)["openai"], "Key required")
+        with patch.dict(editor.os.environ, {"ALIAS_VERIFIER_ENABLED": "1"}):
+            self.assertEqual(editor.provider_states(data, parsed), dict.fromkeys(("openai", "anthropic"), "Key required"))
+
+    def test_primary_of_a_fallback_is_retargeted_but_not_removed(self):
+        config = editor.edit(CONFIG, "create", "work", "sol")
+        self.assertIn("Review removal of work", editor.page(config, "1"))
+        config = '[server]\nchat_fallbacks = {work = "spare"}\n' + config + """
+[[route]]
+name = "spare"
+upstream = "other"
+locality = "cloud"
+surfaces = { chat = "managed" }
+"""
+        with self.assertRaisesRegex(editor.Invalid, "chat_fallbacks"):
+            editor.edit(config, "delete", "work", "")
+        self.assertNotIn("Review removal of work", editor.page(config, "1"))
+        self.assertIn('upstream_model = "haiku"', editor.edit(config, "update", "work", "haiku"))
+
+    def test_comments_after_an_alias_survive_its_edits(self):
+        config = editor.edit(CONFIG, "create", "work", "sol")
+        note = "\n# svincolo-latest luna gpt-6-luna\n# Ask before changing the next route.\n"
+        config = config.rstrip() + "\n" + note + '[[route]]\nname = "last"\nupstream = "x"\nlocality = "cloud"\nsurfaces = {}\n'
+        updated = editor.edit(config, "update", "work", "haiku")
+        removed = editor.edit(config, "delete", "work", "")
+        for before, after in [(config, updated), (config, removed), (removed, config)]:
+            self.assertIn(note, after)
+            record = editor.rollback_record(before, "2", "work")
+            self.assertIn(note, editor.rollback(after, "2", "work", record))
+        # Edits do not pile up blank lines either.
+        self.assertEqual(editor.edit(updated, "update", "work", "sol"), config)
 
     def test_protected_alias_and_restricted_catalog_entries(self):
         for config in (CONFIG + '\n[[contract]]\nroutes=["high"]\nsurface="chat"\n',
@@ -147,7 +202,14 @@ base_url = "http://localhost:11434"
         with self.assertRaises(editor.Invalid):
             editor.edit(empty, "create", "work", "sol")
         other = CONFIG.replace("spunto", "notes")
-        self.assertIn("Aliases are read-only", editor.page(other, "1"))
+        html = editor.page(other, "1")
+        self.assertIn('Aliases are read-only. ALIAS_CALLER is "spunto"', html)
+        self.assertIn("Available apps: notes, quire.", html)
+        self.assertIn("<h2>high</h2>", html)
+        self.assertIn("Used by notes, quire", html)
+        self.assertNotIn("<form", html)
+        with self.assertRaises(editor.Invalid):
+            editor.edit(other, "update", "high", "latest/haiku")
         with patch.dict(editor.os.environ, {"ALIAS_CALLER": "notes"}):
             self.assertIn("Create an alias for notes", editor.page(other, "1"))
             self.assertEqual(tomllib.loads(editor.edit(other, "create", "work", "sol"))["caller"][1]["routes"], ["high"])
@@ -193,11 +255,25 @@ base_url = "http://localhost:11434"
                 for key, label in [("applied_config_sha256","applied"),("rejected_config_sha256","rejected")]:
                     data.write_text(editor.json.dumps({key:editor.hashlib.sha256(CONFIG.encode()).hexdigest()}))
                     self.assertIn(label, editor.application_status(CONFIG))
+                digest = editor.hashlib.sha256(CONFIG.encode()).hexdigest()
+                data.write_text(editor.json.dumps({"rejected_config_sha256": digest, "last_attempt_s": 1793491200,
+                                                   "rejection_reason": "route <high> " + "x" * 400}))
+                html = editor.page(CONFIG, "1")
+                self.assertIn('<p role="alert">Configuration rejected.', html)
+                self.assertIn("route &lt;high&gt; x", html)
+                self.assertNotIn("x" * 300, html)
+                data.write_text(editor.json.dumps({"applied_config_sha256": digest, "last_attempt_s": 1793491200}))
+                html = editor.page(CONFIG, "1")
+                self.assertIn("Checked at <time", html)
+                self.assertNotIn('role="alert"', html)
                 data.write_text('{"applied_config_sha256":"different"}')
                 self.assertIn("pending", editor.application_status(CONFIG))
                 data.write_text("1793491200")
                 with patch.dict(editor.os.environ, {"ALIAS_WORKER_STATUS_FILE":str(data),"ALIAS_VERIFIER_ENABLED":"1"}):
                     self.assertIn("2026-11-01", editor.worker_message())
+                    for hours, stopped in [(1, False), (5, True)]:
+                        data.write_text(str(int(time.time()) - hours * 3600))
+                        self.assertEqual("looks stopped" in editor.worker_message(), stopped)
 
     def test_handler_preview_confirmation_and_audit(self):
         from unittest.mock import Mock
@@ -261,6 +337,63 @@ key_file = "openai.key"
                 failed = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=5)
                 self.assertNotEqual(failed.returncode, 0)
                 self.assertIn(str(account / "ca.crt"), failed.stderr)
+
+    def test_origins_are_normalized_and_checked(self):
+        import subprocess
+        import sys
+        def check(value):
+            env = dict(editor.os.environ, ALIAS_ORIGIN=value)
+            return subprocess.run([sys.executable, "-B", str(editor.__file__), "--check"],
+                                  env=env, capture_output=True, text=True, timeout=5)
+        result = check("https://A.example/, http://[::1]:8082")
+        self.assertEqual(editor.json.loads(result.stdout)["origins"], ["http://[::1]:8082", "https://a.example"])
+        for value in ("example.com", "https://a.example/path", "https://a.example,", ""):
+            with self.subTest(value):
+                result = check(value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("ALIAS_ORIGIN", result.stderr)
+
+    def test_unknown_origin_names_the_setting(self):
+        from unittest.mock import Mock
+        obj = object.__new__(editor.Handler)
+        obj.send = Mock()
+        obj.authorized = lambda: True
+        obj.headers = {"Origin": "https://elsewhere.example"}
+        obj.do_POST()
+        self.assertEqual(obj.send.call_args.args[0], 403)
+        self.assertIn("ALIAS_ORIGIN", obj.send.call_args.args[1])
+
+    def test_leftover_caps_and_old_usage_are_visible(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        import io
+        import sys
+        import tempfile
+        with tempfile.TemporaryDirectory() as d, patch.dict(editor.os.environ, {"SVINCOLO_SPEND_DIR": d}):
+            module = SimpleNamespace(**runpy.run_path(str(Path(__file__).resolve().parents[1] / "deploy/cost-ui/spend.py")))
+            rule = dict(period="week", soft=None, hard=3000000, token_soft=None, token_hard=200)
+            module.atomic("limits.json", {"app": {"gone": rule}, "provider": {}})
+            obj = object.__new__(editor.Handler)
+            obj.send = Mock()
+            with patch.dict(sys.modules, {"spend": module}), patch.object(editor, "kubernetes", return_value=("1", CONFIG, {})), \
+                    patch("sys.stdout", io.StringIO()):
+                for age in (10, 300):
+                    module.atomic("usage.json", {"recorded_at": int(time.time()) - age,
+                                                 "periods": {p: dict(app={}, provider={}) for p in module.PERIODS}})
+                    html = editor.page(CONFIG, "1")
+                    self.assertIn("Usage recorded at", html)
+                    self.assertEqual("Usage is out of date" in html, age == 300)
+                card = html.split("Caps without a matching app or provider")[1]
+                self.assertIn("App · gone", card)
+                self.assertIn("Current week caps · Soft USD unlimited · Hard USD 3", card)
+                form = dict(re.findall(r'name="([a-z_]+)" value="([^"]*)"', card))
+                obj.submit(dict(form, hard="5"))
+                self.assertEqual(obj.send.call_args.args[0], 400)
+                self.assertEqual(module.read("limits.json")["app"], {"gone": rule})
+                obj.submit(form)
+                self.assertEqual(obj.send.call_args.args[0], 303)
+                self.assertEqual(module.read("limits.json")["app"], {})
+                self.assertNotIn("Caps without a matching", editor.page(CONFIG, "1"))
 
     def test_app_token_and_comma_caps_round_trip(self):
         from types import SimpleNamespace

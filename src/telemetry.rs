@@ -2,6 +2,8 @@
 //! in metric labels. Only publish whole files with a rename in the same directory.
 use serde_json::json;
 use std::{
+    collections::BTreeMap,
+    io,
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -12,7 +14,8 @@ use std::{
 
 static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 static UNKNOWN: AtomicU64 = AtomicU64::new(0);
-static REJECTED: AtomicU64 = AtomicU64::new(0);
+/// By fault code. Those are constants, so the number of series is fixed.
+static REJECTED: Mutex<BTreeMap<&str, u64>> = Mutex::new(BTreeMap::new());
 static COMPLETED: AtomicU64 = AtomicU64::new(0);
 static INTERRUPTED: AtomicU64 = AtomicU64::new(0);
 static FIRST_BYTE_US: AtomicU64 = AtomicU64::new(0);
@@ -38,17 +41,35 @@ impl Throttle {
     }
 }
 
+/// What fails at the moment, so that a lasting fault and its end are each
+/// logged once.
+pub struct Faults<T>(Mutex<BTreeMap<String, T>>);
+impl<T: PartialEq + Copy> Faults<T> {
+    pub const fn new() -> Self {
+        Self(Mutex::new(BTreeMap::new()))
+    }
+    /// Records the state of a subject and tells whether it is news.
+    pub fn set(&self, subject: &str, fault: Option<T>) -> bool {
+        let mut faults = self.0.lock().unwrap();
+        match fault {
+            Some(fault) => faults.insert(subject.to_owned(), fault) != Some(fault),
+            None => faults.remove(subject).is_some(),
+        }
+    }
+}
+
 pub fn usage(attempts: u8, known: u8) {
     UNKNOWN.fetch_add(u64::from(attempts.saturating_sub(known)), Relaxed);
 }
 pub fn attempt() {
     ATTEMPTS.fetch_add(1, Relaxed);
 }
-pub fn rejected() {
-    REJECTED.fetch_add(1, Relaxed);
+pub fn rejected(code: &'static str) {
+    *REJECTED.lock().unwrap().entry(code).or_default() += 1;
 }
 
 async fn publish(path: &Path, bytes: &[u8]) -> bool {
+    static FAULTS: Faults<io::ErrorKind> = Faults::new();
     let Some(filename) = path.file_name() else {
         return false;
     };
@@ -62,11 +83,17 @@ async fn publish(path: &Path, bytes: &[u8]) -> bool {
         tokio::fs::rename(&temp, path).await
     }
     .await;
-    if let Err(e) = result {
-        eprintln!("svincolo: operational snapshot unavailable ({})", e.kind());
-        return false;
+    let fault = result.err().map(|error| error.kind());
+    if FAULTS.set(&path.to_string_lossy(), fault) {
+        let path = path.display();
+        match fault {
+            Some(kind) => {
+                eprintln!("svincolo: operational snapshot unavailable: {path} ({kind})");
+            }
+            None => eprintln!("svincolo: operational snapshot written again: {path}"),
+        }
     }
-    true
+    fault.is_none()
 }
 
 pub async fn metrics(path: &Path, gauges: &[(&str, usize)], durable: &str) {
@@ -74,6 +101,7 @@ pub async fn metrics(path: &Path, gauges: &[(&str, usize)], durable: &str) {
     for (name, value) in gauges {
         text.push_str(&format!("svincolo_{name} {value}\n"));
     }
+    let rejected = REJECTED.lock().unwrap().clone();
     for (name, value) in [
         ("connections", CONNECTIONS.load(Relaxed)),
         (
@@ -88,7 +116,7 @@ pub async fn metrics(path: &Path, gauges: &[(&str, usize)], durable: &str) {
         ),
         ("attempts_total", ATTEMPTS.load(Relaxed)),
         ("unknown_usage_total", UNKNOWN.load(Relaxed)),
-        ("rejections_total", REJECTED.load(Relaxed)),
+        ("rejections_total", rejected.values().sum()),
         ("responses_completed_total", COMPLETED.load(Relaxed)),
         ("responses_interrupted_total", INTERRUPTED.load(Relaxed)),
         ("first_byte_microseconds_sum", FIRST_BYTE_US.load(Relaxed)),
@@ -98,6 +126,11 @@ pub async fn metrics(path: &Path, gauges: &[(&str, usize)], durable: &str) {
         ),
     ] {
         text.push_str(&format!("svincolo_{name} {value}\n"));
+    }
+    for (code, value) in rejected {
+        text.push_str(&format!(
+            "svincolo_rejections_by_code_total{{code=\"{code}\"}} {value}\n"
+        ));
     }
     text.push_str(durable);
     publish(path, text.as_bytes()).await;
@@ -221,5 +254,17 @@ mod tests {
         let at = |seconds| throttle.pass(start + Duration::from_secs(seconds));
         assert_eq!([at(0), at(1), at(59)], [Some(0), None, None]);
         assert_eq!([at(60), at(61), at(300)], [Some(2), None, Some(1)]);
+    }
+
+    #[test]
+    fn a_lasting_fault_and_its_end_are_each_news_once() {
+        let faults = Faults::new();
+        let steps = [None, Some("a"), Some("a"), Some("b"), None, None];
+        assert_eq!(
+            steps.map(|fault| faults.set("file", fault)),
+            [false, true, false, true, true, false]
+        );
+        faults.set("file", Some("a"));
+        assert!(!faults.set("other", None));
     }
 }

@@ -84,6 +84,27 @@
 - `check`, `matrix` and `plan` show automatic fallbacks. The text matrix has an
   extra column only when a fallback is configured.
 
+- `anthropic_error` events describe failed Anthropic calls like `openai_error`,
+  and `connection_failed` names why a provider could not be reached.
+  `response_end` tells `idle_timeout` and `deadline` from `read_error`.
+- Stderr says why the spending ledger is unavailable, answers every SIGHUP and
+  reports an unwritable metrics or status file once instead of every second.
+  `svincolo_rejections_by_code_total` splits rejections by error code. A cap that
+  is only held by requests in progress has its own message.
+- Client address headers that a proxy adds, such as `x-real-ip` and
+  `cf-connecting-ip`, and `via` and `origin` no longer reach providers.
+
+### Alias editor
+
+- OpenAI and Anthropic models can be selected without the verification worker.
+  An alias that is the primary of an automatic fallback cannot be removed.
+- Comments and family markers after an edited alias are kept.
+- `ALIAS_ORIGIN` accepts spaces and a trailing slash, is checked at startup and
+  shown by `--check`. A value that is not an origin now stops the editor.
+- The page shows rejected configurations with their reason, a stopped worker,
+  outdated usage figures, and caps left by renamed or removed applications.
+  Without a matching `ALIAS_CALLER` it lists the aliases and application names.
+
 ### Operator migration
 
 - Review `[[caller]]` grants before upgrading. An omitted `routes` now grants every configured route, including future additions. An explicit list keeps the previous restriction. For compatibility across older and newer versions use `routes = ["*"]` only when every route is intended.

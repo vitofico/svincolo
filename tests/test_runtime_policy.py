@@ -44,7 +44,7 @@ def wait_for(predicate):
 
 
 @contextmanager
-def router(upstream="", caller="", on_call=None, buffered=False, server=""):
+def router(upstream="", caller="", on_call=None, buffered=False, server="", metrics="metrics.prom"):
     calls = []
 
     def observe(path, body):
@@ -92,14 +92,13 @@ key_file="test.key"
 {caller}
 """)
         status = folder / "status.json"
-        metrics = folder / "metrics.prom"
         output = folder / "events.log"
         with output.open("w") as stream:
             proc = subprocess.Popen([str(BIN), "serve", "--config", str(config)], stdout=subprocess.PIPE if buffered else stream,
                                     stderr=subprocess.PIPE, text=True, env={
                                         "SVINCOLO_BUFFER_LOGS": str(int(buffered)),
                                         "SVINCOLO_SPEND_DIR": tmp, "SVINCOLO_STATUS_FILE": str(status),
-                                        "SVINCOLO_METRICS_FILE": str(metrics)})
+                                        "SVINCOLO_METRICS_FILE": str(folder / metrics)})
             assert proc.stderr is not None
             try:
                 line = proc.stderr.readline()
@@ -134,7 +133,7 @@ class RuntimePolicy(unittest.TestCase):
     def test_denial_never_debits_rate_or_dispatches(self):
         for scope in ("caller", "upstream"):
             for stale in (False, True):
-                with self.subTest(scope=scope, stale=stale), router(**{scope: "requests_per_minute=1"}) as (call, calls, folder, _, _):
+                with self.subTest(scope=scope, stale=stale), router(**{scope: "requests_per_minute=1"}) as (call, calls, folder, proc, _):
                     limits = folder / "limits.json"
                     now = int(time.time())
                     limits.write_text('{"app":{"example":{"period":"day","hard":1}},"provider":{}}')
@@ -142,9 +141,10 @@ class RuntimePolicy(unittest.TestCase):
                         "recorded_at": now - (200 if stale else 0),
                         "periods": {"day": {"start": now - 60, "end": now + 60,
                                             "app": {"example": 1}, "provider": {}}}}))
-                    self.assertEqual(call()[0], 503 if stale else 402)
+                    for _ in range(2):
+                        self.assertEqual(call()[0], 503 if stale else 402)
                     self.assertFalse(calls)
-                    [event] = logged(folder, "request_refused")
+                    event, _repeat = logged(folder, "request_refused")
                     self.assertTrue(event.pop("request_id"))
                     self.assertEqual(event, {
                         "event": "request_refused", "status": 503 if stale else 402,
@@ -154,6 +154,19 @@ class RuntimePolicy(unittest.TestCase):
                     self.assertEqual(call()[0], 200)
                     self.assertEqual(call()[0], 429)
                     self.assertEqual(calls, [CHAT])
+                    counts = {"spend_state_unavailable" if stale else "spend_cap_reached": 2,
+                              f"{scope}_rate_limit": 1}
+                    names = {f'svincolo_rejections_by_code_total{{code="{code}"}}': count
+                             for code, count in counts.items()}
+                    wait_for(lambda: gauges(folder).get("svincolo_rejections_total") == 3)
+                    self.assertEqual({name: count for name, count in gauges(folder).items()
+                                      if "by_code" in name}, names)
+                    # The reason is logged once, not for each refused request.
+                    proc.terminate()
+                    assert proc.stderr is not None
+                    self.assertEqual([line for line in proc.stderr if "ledger" in line],
+                                     ["svincolo: spending ledger unavailable: usage.json is older than 120 seconds\n"]
+                                     if stale else [])
 
     def test_permission_refusals_are_logged_without_the_key(self):
         with router(caller='surface_grants={strict=["chat"],chat=["images"]}') as (call, calls, folder, proc, _):
@@ -284,6 +297,32 @@ class RuntimePolicy(unittest.TestCase):
             events = [json.loads(row) for row in (folder / "events.log").read_text().splitlines()]
             self.assertEqual([row["outcome"] for row in events if row["event"] == "response_end"],
                              ["protocol_error", "complete"])
+
+    def test_each_requested_reload_is_answered(self):
+        with router() as (_, _calls, folder, proc, _mock):
+            assert proc.stderr is not None
+            wait_for((folder / "status.json").is_file)
+            def reload():
+                proc.send_signal(signal.SIGHUP)
+                assert proc.stderr is not None
+                return proc.stderr.readline()
+            self.assertEqual(reload(), "svincolo: configuration unchanged\n")
+            (folder / "test.toml").write_text("version = 100")
+            rejected = reload()
+            self.assertIn("configuration reload rejected", rejected)
+            self.assertEqual(reload(), rejected)
+
+    def test_a_lasting_write_failure_is_logged_once(self):
+        with router(metrics="late/metrics.prom") as (_, _calls, folder, proc, _mock):
+            assert proc.stderr is not None
+            time.sleep(2.5)
+            (folder / "late").mkdir()
+            wait_for((folder / "late/metrics.prom").is_file)
+            proc.terminate()
+            lines = [line for line in proc.stderr if "operational snapshot" in line]
+            self.assertEqual(len(lines), 2, lines)
+            self.assertIn("unavailable", lines[0])
+            self.assertIn("written again", lines[1])
 
     def test_reload_refuses_settings_that_need_a_database(self):
         for setting, place in [("tokens_per_minute=1000", 'key_file="provider.key"'),

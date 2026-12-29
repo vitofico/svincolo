@@ -280,7 +280,7 @@ impl Drop for Process {
 struct Router {
     process: Process,
     url: String,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     _stderr: BufReader<std::process::ChildStderr>,
 }
 
@@ -316,7 +316,8 @@ surfaces = {{ chat = "raw" }}
             ),
         )
         .unwrap();
-        let mut process = Process(router_command(&config, ca).spawn().unwrap());
+        let events = fs::File::create(dir.path().join("events.jsonl")).unwrap();
+        let mut process = Process(router_command(&config, ca).stdout(events).spawn().unwrap());
         let stderr = process.0.stderr.take().unwrap();
         let (line, stderr) = timeout(
             WAIT,
@@ -337,9 +338,19 @@ surfaces = {{ chat = "raw" }}
         Self {
             process,
             url: format!("http://{addr}/v1/chat/completions"),
-            _dir: dir,
+            dir,
             _stderr: stderr,
         }
+    }
+
+    fn expect_tls_failure(&self, host: &str) {
+        let events = fs::read_to_string(self.dir.path().join("events.jsonl")).unwrap();
+        let line = events
+            .lines()
+            .find(|line| line.contains("connection_failed"))
+            .expect("a failed connection must be logged");
+        assert!(line.contains(r#""cause":"tls""#), "{line}");
+        assert!(!line.contains(host), "{line}");
     }
 
     fn request(&self, client: &reqwest::Client, hold: bool) -> reqwest::RequestBuilder {
@@ -398,9 +409,11 @@ async fn tls_negotiates_each_protocol_and_validates_the_ca_and_hostname() {
         let router = Router::start(&mock, "127.0.0.1", None, 4).await;
         let response = router.request(&client, false).send().await.unwrap();
         expect_no_provider(response, StatusCode::BAD_GATEWAY, "upstream_unreachable").await;
+        router.expect_tls_failure("127.0.0.1");
         let router = Router::start(&mock, "localhost", Some(&cert.ca), 4).await;
         let response = router.request(&client, false).send().await.unwrap();
         expect_no_provider(response, StatusCode::BAD_GATEWAY, "upstream_unreachable").await;
+        router.expect_tls_failure("localhost");
         timeout(Duration::from_secs(2), async {
             while mock.rejected_handshakes.load(Ordering::Relaxed) < 2 {
                 tokio::time::sleep(Duration::from_millis(5)).await;

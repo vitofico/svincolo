@@ -358,7 +358,7 @@ async fn dispatch(
     if request.method() == Method::GET && path == "/readyz" && !draining {
         if app.store.as_ref().is_some_and(|store| store.unresponsive()) {
             // Probes repeat, so this counts as refused without a log line.
-            crate::telemetry::rejected();
+            crate::telemetry::rejected(durable::OFFLINE.code);
             return Metadata::new().describe(durable::OFFLINE, None);
         }
         return StatusCode::OK.into_response();
@@ -1258,7 +1258,9 @@ impl http_body::Body for ActiveResponse {
                     self.completion.frame(b.len());
                 }
             }
-            Poll::Ready(Some(Err(_))) => self.completion.outcome = "read_error",
+            Poll::Ready(Some(Err(error))) => {
+                self.completion.outcome = upstream::interruption(error);
+            }
             Poll::Ready(None) => self.completion.outcome = "complete",
             Poll::Pending => {}
         }
@@ -1712,7 +1714,7 @@ impl Metadata<'_> {
     }
 
     fn error_with_details(&self, fault: Fault, details: Option<serde_json::Value>) -> Response {
-        crate::telemetry::rejected();
+        crate::telemetry::rejected(fault.code);
         if fault.status == 429 {
             let constraint = match (fault.code, fault.message) {
                 ("body_budget_exhausted", "Managed work exceeds the buffer budget.") => {

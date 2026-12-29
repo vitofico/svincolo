@@ -146,6 +146,7 @@ impl Fixture {
 [[upstream]]
 name = "claude"
 kind = "anthropic"
+provider = "anthropic"
 base_url = "http://{upstream_addr}/v1"
 key_file = "provider.key"
 allow_plain_http = true
@@ -477,6 +478,10 @@ async fn preserves_native_provider_error() {
     let events = fixture.events("native_usage");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["known_attempts"], 0);
+    let events = fixture.events("anthropic_error");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["error_type"], "overloaded_error");
+    assert_eq!(events[0]["retry_after_s"], 7);
     fixture.seen().await;
     fixture.no_more_calls();
 }
@@ -662,7 +667,7 @@ async fn managed_native_translates_and_repairs_with_original_schema() {
     assert_eq!(events.len(), 1);
     let event = &events[0];
     assert_eq!(event["caller"], "test");
-    assert_eq!(event["provider"], "claude");
+    assert_eq!(event["provider"], "anthropic");
     assert_eq!(event["upstream_model"], "claude-test");
     assert_eq!(
         event["request_id"],

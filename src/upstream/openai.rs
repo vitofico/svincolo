@@ -1,5 +1,4 @@
-//! OpenAI can echo request data in any error field. Never serialize its JSON,
-//! free text or arbitrary headers into diagnostics.
+use super::diagnostic::{event, header, known, parse};
 use axum::http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,19 +15,6 @@ struct Error {
     code: Option<String>,
     param: Option<String>,
     message: Option<String>,
-}
-
-fn known(field: Option<&str>, names: &[&str]) -> Value {
-    match field {
-        None => Value::Null,
-        Some(value) => json!(
-            names
-                .iter()
-                .copied()
-                .find(|&s| s == value)
-                .unwrap_or("other")
-        ),
-    }
 }
 
 fn message_hint(message: &str) -> &'static str {
@@ -58,38 +44,29 @@ pub(super) fn diagnostic(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Value {
-    let mut event = json!({
-        "event": "openai_error", "request_id": request_id, "attempt": attempt,
-        "status": status.as_u16(),
-    });
-    let header = |name: &str| headers.get(name)?.to_str().ok();
-    if let Some(id) = header("x-request-id")
+    let mut event = event(
+        "openai_error",
+        request_id,
+        attempt,
+        status,
+        headers,
+        &[
+            ("retry-after", "retry_after_s"),
+            ("retry-after-ms", "retry_after_ms"),
+            ("x-ratelimit-limit-requests", "limit_requests"),
+            ("x-ratelimit-remaining-requests", "remaining_requests"),
+            ("x-ratelimit-limit-tokens", "limit_tokens"),
+            ("x-ratelimit-remaining-tokens", "remaining_tokens"),
+        ],
+    );
+    if let Some(id) = header(headers, "x-request-id")
         && let Some(suffix) = id.strip_prefix("req_")
         && suffix.len() == 32
         && suffix.bytes().all(|b| b.is_ascii_hexdigit())
     {
         event["openai_request_id"] = json!(id);
     }
-    for (name, field) in [
-        ("retry-after", "retry_after_s"),
-        ("retry-after-ms", "retry_after_ms"),
-        ("x-ratelimit-limit-requests", "limit_requests"),
-        ("x-ratelimit-remaining-requests", "remaining_requests"),
-        ("x-ratelimit-limit-tokens", "limit_tokens"),
-        ("x-ratelimit-remaining-tokens", "remaining_tokens"),
-    ] {
-        if let Some(n) = header(name).and_then(|s| s.parse::<u32>().ok()) {
-            event[field] = json!(n);
-        }
-    }
-    if let Some(retry) = header("x-should-retry").and_then(|s| s.parse::<bool>().ok()) {
-        event["should_retry"] = json!(retry);
-    }
-
-    // Bound extra parsing separately from the transport's error-body limit.
-    if body.len() > 16 * 1024 {
-        event["body"] = json!("oversize");
-    } else if let Ok(Envelope { error }) = serde_json::from_slice(body) {
+    if let Some(Envelope { error }) = parse(&mut event, body) {
         event["error_type"] = known(
             error.kind.as_deref(),
             &[
@@ -135,12 +112,6 @@ pub(super) fn diagnostic(
             ],
         );
         event["message_hint"] = json!(error.message.as_deref().map(message_hint));
-    } else {
-        event["body"] = json!(if body.is_empty() {
-            "empty"
-        } else {
-            "unrecognized"
-        });
     }
     event
 }

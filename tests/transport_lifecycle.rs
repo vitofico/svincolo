@@ -1602,3 +1602,21 @@ async fn broken_stream_reports_one_read_error_after_the_head() {
         .await;
     fixture.no_extra_calls();
 }
+
+#[tokio::test]
+async fn a_stream_cut_by_the_request_deadline_is_reported_as_such() {
+    let mut fixture = Fixture::start("").await;
+    let mut response = fixture
+        .chat("?hold=stream")
+        .header("x-svincolo-timeout-ms", "600")
+        .send()
+        .await
+        .unwrap();
+    first_chunk(&mut response).await;
+    let _call = fixture.call().await;
+    assert!(response.chunk().await.is_err());
+    let id = response.headers()["x-svincolo-request-id"]
+        .to_str()
+        .unwrap();
+    fixture.assert_terminal(id, "deadline").await;
+}

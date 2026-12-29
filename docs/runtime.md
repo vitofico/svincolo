@@ -60,7 +60,12 @@ It considers the estimate only with a hard monetary cap, for both application
 and provider scopes. Each admitted attempt adds its estimate. An observed
 total at the cap blocks new work. Hard caps require a snapshot no older than
 120 seconds, and at most five seconds ahead of the router's clock, covering
-the active period. A missing required count fails closed.
+the active period. A missing required count fails closed. Stderr names the
+file or period and the reason once, for example `usage.json is older than 120
+seconds`, and says when it is available again.
+A 402 whose message says that requests in progress reserve the remaining budget
+clears when those are priced, or ten minutes after they finish. Its
+`Retry-After` is at most 30 seconds.
 Reported token totals can omit unmeasured usage.
 
 A process-local table holds at most 32768 outstanding request IDs. Priced IDs
@@ -81,13 +86,16 @@ Keep the router's configuration and spend mounts read-only.
 | Variable | Output |
 |---|---|
 | `SVINCOLO_STATUS_FILE` | JSON with last attempt and success epoch seconds, process generation, applied and rejected TOML SHA-256 values and rejection reason. Mount the same file read-only for the editor. |
-| `SVINCOLO_METRICS_FILE` | Prometheus text about once per second. Prefer a local temporary filesystem. Gauges cover active and queued requests, open connections, requests being received in durable mode (`submissions`), buffered bytes, bytes held in the queue (`queued_bytes`) and observation memory. Counters track attempts, unknown usage, rejections, refused connections, response outcomes, log pressure and first-byte timing. |
+| `SVINCOLO_METRICS_FILE` | Prometheus text about once per second. Prefer a local temporary filesystem. Gauges cover active and queued requests, open connections, requests being received in durable mode (`submissions`), buffered bytes, bytes held in the queue (`queued_bytes`) and observation memory. Counters track attempts, unknown usage, rejections, rejections per error code (`svincolo_rejections_by_code_total{code="..."}`, present once a code occurred), refused connections, response outcomes, log pressure and first-byte timing. |
 | `SVINCOLO_BUFFER_LOGS=1` | Dedicated stdout writer, bounded to 1024 records plus the active write. Default logging is synchronous. |
 
 The generation starts again at process startup. A digest identifies TOML
 content and does not attest to credential freshness. A status file can outlive
 its writer. Check process health and timestamps. Rejected reloads preserve
 the prior configuration. A signal or the next poll retries rejected inputs.
+Each SIGHUP is answered on stderr: reloaded, `configuration unchanged` or
+rejected. A repeated rejection found by the poll is printed once. A status or
+metrics file that cannot be written is reported once, and again when it recovers.
 The database is opened only at startup. A reload that adds `tokens_per_minute`
 or `chat_fallbacks` without it, or removes every caller with it, is rejected.
 The warnings of `svincolo check` are also printed to stderr when serving starts
@@ -117,8 +125,10 @@ once per minute, with the number left out in between as `suppressed`. When
 error, such as `upstream_unreachable` or `invalid_output`, and null for an
 answer from the provider. `queue_ms` is the part of `duration_ms` spent waiting
 in the in-memory queue. It excludes the time a durable job was stored. `response_end` describes the
-observed body lifecycle, including protocol errors, read errors, a local-only
-cut or an incomplete drop. Completion means transport completion with no
+observed body lifecycle, including protocol errors, a local-only cut or an
+incomplete drop. `idle_timeout` means that the provider sent nothing for 120
+seconds, `deadline` that the request or route timeout ended the answer, and
+`read_error` that the provider or the network broke it off. Completion means transport completion with no
 observed failure. It does not certify a valid answer or delivery to the user.
 The shutdown event distinguishes normal drain, second signal and grace expiry.
 Set the supervisor's grace above drain delay plus router grace.
@@ -131,6 +141,9 @@ the same value as `request_id`. It differs from the public `request_id` of
 which append the attempt number. Each HTTP error with a completed
 error-body read has its own one-based `attempt`, including intermediate
 format refusals. Router refusals and transport failures are separate.
+A failed connection has a `connection_failed` event with the same `request_id`,
+the `attempt`, `provider` and a `cause`: `dns`, `refused`, `tls`, `timeout`,
+`reset` or `other`. It holds no address.
 
 Use `status`, `error_type`, `error_code` and `error_param` to identify
 the failure. `message_hint` is a matched phrase such as `slow down`, not
@@ -144,6 +157,12 @@ trace the exact request. Numeric retry delays (`retry_after_s`,
 `retry_after_ms`), boolean `should_retry`, and request and token limits
 and remaining counts reflect the response headers. A missing counter
 does not establish that capacity was available.
+
+Upstreams labeled `provider = "anthropic"` (or named `anthropic` by default)
+have the same event as `anthropic_error`. It has `error_type`, an `error_code`
+for the monthly spend cap, `anthropic_request_id`, `retry_after_s`,
+`should_retry`, and remaining counts and reset times (`remaining_requests`,
+`reset_input_tokens` and so on). Error messages are never read into it.
 
 A `native_usage` record without known usage or an image count names the cause
 in `observation_skipped`:
