@@ -238,3 +238,64 @@ fn cross_field_warnings_and_mode_ordering() {
             .contains("unreachable")
     );
 }
+
+#[test]
+fn every_command_names_the_second_provider_of_a_fallback() {
+    let config = BASE.replace("[server]", "[server]\nchat_fallbacks={low=\"reserve\"}")
+        + r#"routes=["*"]
+[[upstream]]
+name="backup"
+kind="openai_compatible"
+base_url="http://127.0.0.1:2/v1"
+managed_profile="prompt"
+[[route]]
+name="reserve"
+upstream="backup"
+upstream_model="pinned-model"
+locality="local"
+surfaces={chat="managed"}
+"#;
+    let expected =
+        serde_json::json!({"route":"reserve","provider":"backup","upstream_model":"pinned-model"});
+    let check = run(&config, &["check"], "", 0);
+    assert_eq!(check["chat_fallbacks"]["low"], expected);
+    let warning = |output: &Value| {
+        let warnings = output["warnings"].to_string();
+        warnings.contains("SVINCOLO_DATABASE_URL")
+    };
+    assert!(warning(&check));
+    let matrix = run(&config, &["matrix"], "", 0);
+    for row in matrix["rows"].as_array().unwrap() {
+        let shown = row["route"] == "low" && row["api"] == "chat";
+        assert_eq!(row.get("fallback"), shown.then_some(&expected));
+    }
+    let input = r#"{"model":"low","messages":[{"role":"user","content":"hello"}]}"#;
+    let plan = ["plan", "--caller", "reader"];
+    assert_eq!(run(&config, &plan, input, 0)["fallback"], expected);
+    let once = run(
+        &config,
+        &["plan", "--caller", "reader", "--no-retry"],
+        input,
+        0,
+    );
+    assert_eq!(once.get("fallback"), None);
+
+    let text = |config: &str, command: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("router.toml"), config).unwrap();
+        fs::write(dir.path().join("caller.key"), "synthetic-token").unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_svincolo"))
+            .args([command, "--config"])
+            .arg(dir.path().join("router.toml"))
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let shown = "reserve (backup, pinned-model)";
+    assert!(text(&config, "check").contains(&format!("chat fallback low -> {shown}\n")));
+    assert!(text(&config, "matrix").contains(&format!("\t{shown}\n")));
+    assert!(!warning(&run(BASE, &["check"], "", 0)));
+    for command in ["check", "matrix"] {
+        assert!(!text(BASE, command).contains("fallback"));
+    }
+}

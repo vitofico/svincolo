@@ -98,7 +98,8 @@ Use a dated row containing only `audio_duration_usd_per_minute` for a
 duration-billed transcription model. The report uses provider-reported
 `audio_duration_ms` when available. When a successful transcription lacks
 provider duration, it can use `uploaded_audio_duration_ms` measured from a
-validated WAV or Ogg Opus upload. Rates are prorated to milliseconds. The
+validated WAV or Ogg Opus upload. This includes plain text and subtitle
+answers, which never contain usage. Rates are prorated to milliseconds. The
 dashboard identifies models for which the estimate used uploaded duration.
 If the only measurement is token usage, a duration-priced attempt is
 unpriced. OpenAI lists GPT-Transcribe at $0.0045 per minute. [OpenAI model

@@ -587,12 +587,25 @@ const AUDIO_MODEL: &[u8] = b"Content-Disposition: form-data; name=\"model\"\r\n\
 const PINNED_AUDIO_MODEL: &[u8] =
     b"Content-Disposition: form-data; name=\"model\"\r\n\r\nlocal/pinned:v1";
 
+// OkHttp and other Android and Java clients add these headers to every part.
+const SIZED_AUDIO: &[u8] = b"Content-Disposition: form-data; name=\"file\"; filename=\"audio\"\r\nContent-Type: audio/wav\r\nContent-Transfer-Encoding: binary\r\nContent-Length: 8\r\n\r\nRIFF\xfflow";
+const SIZED_MODEL: &[u8] = b"content-length:  3 \r\nContent-Disposition: form-data; name=\"model\"\r\nContent-Transfer-Encoding: 8bit\r\n\r\nlow";
+const PINNED_SIZED_MODEL: &[u8] = b"content-length:  15 \r\nContent-Disposition: form-data; name=\"model\"\r\nContent-Transfer-Encoding: 8bit\r\n\r\nlocal/pinned:v1";
+
 #[tokio::test]
 async fn audio_alias_rewrites_only_model_and_preserves_binary_file_in_both_orders() {
     let mut fixture = Fixture::start(false).await;
     for (parts, expected) in [
         ([AUDIO, AUDIO_MODEL], [AUDIO, PINNED_AUDIO_MODEL]),
         ([AUDIO_MODEL, AUDIO], [PINNED_AUDIO_MODEL, AUDIO]),
+        (
+            [SIZED_AUDIO, SIZED_MODEL],
+            [SIZED_AUDIO, PINNED_SIZED_MODEL],
+        ),
+        (
+            [SIZED_MODEL, SIZED_AUDIO],
+            [PINNED_SIZED_MODEL, SIZED_AUDIO],
+        ),
     ] {
         let response = fixture
             .client
@@ -651,6 +664,25 @@ async fn audio_router_refuses_ambiguous_or_incomplete_multipart_before_egress() 
             .header("content-type", AUDIO_TYPE)
             .body(body);
         expect_error(request, status, code).await;
+    }
+    for header in [
+        "Content-Length: 4",
+        "Content-Length: +3",
+        "Content-Length: ",
+        "Content-Length: 3\r\nContent-Length: 3",
+        "Content-Transfer-Encoding: base64",
+        "Content-Transfer-Encoding: binary\r\nContent-Transfer-Encoding: binary",
+        "X-Other: 3",
+    ] {
+        let part = [header.as_bytes(), b"\r\n", AUDIO_MODEL].concat();
+        let request = fixture
+            .client
+            .post(format!("{}{TRANSCRIPTIONS}", fixture.base))
+            .bearer_auth(KEY)
+            .header("content-type", AUDIO_TYPE)
+            .body(audio_upload(&[AUDIO, &part]));
+        let status = StatusCode::UNSUPPORTED_MEDIA_TYPE;
+        expect_error(request, status, "body_not_multipart").await;
     }
     fixture.expect_no_calls().await;
 }

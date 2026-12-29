@@ -122,7 +122,8 @@ impl Ledger {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| unavailable())?
             .as_secs();
-        if state.recorded_at > now || now - state.recorded_at > 120 {
+        // The collector may run on a host whose clock is slightly ahead.
+        if state.recorded_at > now + 5 || now.saturating_sub(state.recorded_at) > 120 {
             return Err(unavailable());
         }
         let mut pending = [0u64; 2];
@@ -331,6 +332,19 @@ mod tests {
             assert!(error.retry_after.is_some());
         }
         assert!(check(path, "soft", "local").await.is_ok());
+        // Only a snapshot in this range is trusted, whatever it then decides.
+        for (recorded_at, trusted) in [
+            (now + 3, true),
+            (now + 30, false),
+            (now - 100, true),
+            (now - 121, false),
+        ] {
+            let snapshot = json!({"recorded_at":recorded_at,"periods":{"day":period}});
+            std::fs::write(path.join("usage.json"), snapshot.to_string()).unwrap();
+            let status = check(path, "app-a", "local").await.err().unwrap().status;
+            assert_eq!(status == StatusCode::PAYMENT_REQUIRED, trusted);
+            assert_eq!(status == StatusCode::SERVICE_UNAVAILABLE, !trusted);
+        }
         std::fs::remove_file(path.join("usage.json")).unwrap();
         assert!(check(path, "soft", "local").await.is_ok());
         assert_eq!(

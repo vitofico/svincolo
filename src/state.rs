@@ -50,6 +50,10 @@ pub struct Reservation {
 }
 
 impl Reservation {
+    pub fn size(&self) -> usize {
+        self.count
+    }
+
     pub fn grow_to(&mut self, count: usize, limit: usize) -> bool {
         assert!(count >= self.count);
         if count == self.count {
@@ -244,11 +248,13 @@ pub async fn reload(
         if next.local_only {
             cloud.cancel();
         }
-        current.send_replace(admission.snapshot(next, cloud));
+        let snapshot = admission.snapshot(next, cloud);
+        current.send_replace(Arc::clone(&snapshot));
         inputs = Arc::new(loaded);
         generation = current.borrow().generation;
         status.record(&path, &inputs, generation, None).await;
         last_error = None;
         eprintln!("svincolo: configuration reloaded");
+        snapshot.config.print_warnings();
     }
 }

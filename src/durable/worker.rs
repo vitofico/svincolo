@@ -10,8 +10,15 @@ use tokio_postgres::SimpleQueryMessage;
 type Executing = HashMap<task::Id, String>;
 
 pub(in crate::server) async fn run(app: Arc<App>) {
-    let store = app.store.as_ref().unwrap();
     let mut tasks = JoinSet::new();
+    tokio::select! {
+        () = work(&app, &mut tasks) => {},
+        () = app.cut.cancelled() => tasks.shutdown().await,
+    }
+}
+
+async fn work(app: &Arc<App>, tasks: &mut JoinSet<()>) {
+    let store = app.store.as_ref().unwrap();
     let mut executing = Executing::new();
     let mut maintenance = every(Duration::from_millis(500));
     let mut retention = every(Duration::from_secs(60));

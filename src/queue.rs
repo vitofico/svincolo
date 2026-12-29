@@ -172,6 +172,8 @@ pub struct Wait<'a> {
     pub bytes: usize,
     pub max_bytes: usize,
     pub resumed: Option<(u64, Instant)>,
+    /// Time spent waiting so far, for the upload and for dispatch.
+    pub spent: Duration,
 }
 
 pub struct Dispatch<'a> {
@@ -228,11 +230,22 @@ impl Dispatch<'_> {
             }
             return self.charge().map_err(|blocked| blocked.failure);
         }
-        self.admit_phase(Phase::Dispatch, || {}).await
+        self.timed_phase(Phase::Dispatch, || {}).await
     }
 
     pub async fn resume_upload(&mut self, before_wait: impl FnOnce()) -> Result<(), Failure> {
-        self.admit_phase(Phase::Upload, before_wait).await
+        self.timed_phase(Phase::Upload, before_wait).await
+    }
+
+    async fn timed_phase(
+        &mut self,
+        phase: Phase,
+        before_wait: impl FnOnce(),
+    ) -> Result<(), Failure> {
+        let started = Instant::now();
+        let admitted = self.admit_phase(phase, before_wait).await;
+        self.wait.spent += started.elapsed();
+        admitted
     }
 
     async fn admit_phase(
@@ -308,7 +321,11 @@ impl Dispatch<'_> {
                     // Recheck under the refund subscription below. The initial
                     // rejection may already be obsolete after before_wait().
                     ready_at: now,
-                    aged_at: self.wait.aging.map(|after| now + after),
+                    // Count from the first wait when an upload queues again.
+                    aged_at: self
+                        .wait
+                        .aging
+                        .map(|after| deadline - self.wait.duration + after),
                     phase,
                 },
             );
@@ -612,6 +629,7 @@ mod tests {
                     bytes: 1,
                     max_bytes: 10,
                     resumed: None,
+                    spent: Duration::ZERO,
                 },
                 slots: Slots::default(),
                 rate: make(),
@@ -677,6 +695,7 @@ mod tests {
                 bytes: 1,
                 max_bytes: 10,
                 resumed: None,
+                spent: Duration::ZERO,
             },
             slots: Slots::default(),
             rate: AttemptBudget::new(Some((&caller.rate, rate)), (&upstream.rate, rate)),
@@ -696,6 +715,74 @@ mod tests {
         let refused = dispatch("other", &other, Duration::ZERO).admit(None).await;
         assert_eq!(refused.err().unwrap().code, UPSTREAM_BUSY.code);
         assert!(waiting.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn waiting_during_the_upload_counts_towards_promotion() {
+        use crate::rate::Rate;
+
+        let (_drain, rx) = watch::channel(false);
+        let active = Arc::new(Capacity::default());
+        let upstream = Arc::new(Capacity::default());
+        let budget = Arc::new(Capacity::default());
+        let rate = Rate {
+            per_minute: None,
+            burst: None,
+            generation: 1,
+            effective_at: std::time::Instant::now(),
+        };
+        let aging = Duration::from_millis(100);
+        let dispatch = |priority| Dispatch {
+            active: Limit {
+                capacity: &active,
+                max: 10,
+            },
+            caller: None,
+            upstream: Limit {
+                capacity: &upstream,
+                max: 1,
+            },
+            wait: Wait {
+                limit: 2,
+                duration: Duration::from_secs(20),
+                aging: Some(aging),
+                priority,
+                budget: &budget,
+                bytes: 1,
+                max_bytes: 10,
+                resumed: None,
+                spent: Duration::ZERO,
+            },
+            slots: Slots::default(),
+            rate: AttemptBudget::new(None, (&upstream.rate, rate)),
+            drain: rx.clone(),
+            peer: None,
+        };
+        let mut background = dispatch(Priority::Background);
+        let mut holder = dispatch(Priority::Interactive);
+        assert!(holder.admit(None).await.is_ok());
+        {
+            let mut upload = Box::pin(background.resume_upload(|| {}));
+            assert!(futures_util::poll!(&mut upload).is_pending());
+            tokio::time::sleep(aging).await;
+            drop(holder);
+            assert!(upload.await.is_ok());
+        }
+        let spent = background.wait.spent;
+        assert!(spent >= aging);
+        let mut holder = dispatch(Priority::Interactive);
+        assert!(holder.admit(None).await.is_ok());
+        let mut interactive = dispatch(Priority::Interactive);
+        let mut interactive = Box::pin(interactive.admit(None));
+        {
+            let mut admission = Box::pin(background.admit(None));
+            assert!(futures_util::poll!(&mut admission).is_pending());
+            assert!(futures_util::poll!(&mut interactive).is_pending());
+            drop(holder);
+            assert!(futures_util::poll!(&mut interactive).is_pending());
+            assert!(admission.await.is_ok());
+        }
+        assert!(background.wait.spent >= spent);
     }
 
     #[test]

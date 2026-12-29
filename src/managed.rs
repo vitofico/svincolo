@@ -26,6 +26,42 @@ const MAX_SCHEMA_BYTES: usize = 64 * 1024;
 const MAX_REPAIR_TEXT: usize = 32 * 1024;
 pub const WORK_RESERVATION: u32 = 4 * 1024 * 1024;
 
+/// Optional parameters of the Chat Completions API. A null leaves them unset.
+const OPTIONAL: [&str; 32] = [
+    "audio",
+    "frequency_penalty",
+    "function_call",
+    "functions",
+    "logit_bias",
+    "logprobs",
+    "max_completion_tokens",
+    "max_tokens",
+    "metadata",
+    "modalities",
+    "n",
+    "parallel_tool_calls",
+    "prediction",
+    "presence_penalty",
+    "prompt_cache_key",
+    "reasoning_effort",
+    "response_format",
+    "safety_identifier",
+    "seed",
+    "service_tier",
+    "stop",
+    "store",
+    "stream",
+    "stream_options",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_logprobs",
+    "top_p",
+    "user",
+    "verbosity",
+    "web_search_options",
+];
+
 pub struct Prepared {
     request: Value,
     dialect: ManagedDialect,
@@ -114,6 +150,8 @@ pub fn prepare(body: &[u8], model: &str, settings: &ManagedSettings) -> Result<P
         return Err(too_large());
     }
     let mut input: Map<String, Value> = serde_json::from_slice(body).map_err(|_| unsupported())?;
+    // Typed clients send null for the options they leave unset.
+    input.retain(|name, value| !value.is_null() || !OPTIONAL.contains(&name.as_str()));
     if input.remove("stream").is_some_and(|stream| stream != false) {
         return Err(capability(STREAM));
     }
@@ -220,7 +258,6 @@ fn anthropic_request(
         request["stop_sequences"] = match stop {
             Value::String(_) => Value::Array(vec![stop]),
             Value::Array(ref values) if values.iter().all(Value::is_string) => stop,
-            Value::Null => Value::Array(Vec::new()),
             _ => return Err(unsupported()),
         };
     }
@@ -234,7 +271,14 @@ fn anthropic_request(
             _ => return Err(unsupported()),
         }
     }
-    for param in ["temperature", "top_p", "user"] {
+    for param in [
+        "temperature",
+        "top_p",
+        "user",
+        "seed",
+        "frequency_penalty",
+        "presence_penalty",
+    ] {
         if input.remove(param).is_some() {
             dropped_params.push(param);
         }
@@ -984,6 +1028,46 @@ mod request_contract {
             let mut tools = replayed.clone();
             tools["tool_calls"] = json!([]);
             assert!(prepare(&history(&tools), "pin", &settings).is_err());
+        }
+    }
+
+    #[test]
+    fn null_options_are_the_same_as_absent_ones() {
+        let nulls = OPTIONAL.map(|name| (name.to_owned(), Value::Null));
+        let nulls = input(Value::Object(nulls.into_iter().collect()));
+        for dialect in DIALECTS {
+            let settings = ManagedSettings {
+                dialect,
+                ..settings()
+            };
+            let plain = prepare(&input(json!({})), "pin", &settings).ok().unwrap();
+            let prepared = prepare(&nulls, "pin", &settings).ok().unwrap();
+            assert_eq!(prepared.request, plain.request);
+            assert!(prepared.dropped_params.is_empty());
+            for unknown in ["messages", "invented"] {
+                let body = input(json!({unknown:null}));
+                assert!(prepare(&body, "pin", &settings).is_err(), "{unknown}");
+            }
+        }
+    }
+
+    #[test]
+    fn anthropic_drops_and_names_sampling_options_it_does_not_have() {
+        let body = input(json!({"seed":7,"frequency_penalty":0.5,"presence_penalty":0.1}));
+        for dialect in DIALECTS {
+            let settings = ManagedSettings {
+                dialect,
+                ..settings()
+            };
+            let prepared = prepare(&body, "pin", &settings).ok().unwrap();
+            let dropped = prepared.dropped_params;
+            if dialect == ManagedDialect::Anthropic {
+                assert_eq!(dropped, ["seed", "frequency_penalty", "presence_penalty"]);
+                assert!(prepared.request.get("seed").is_none());
+            } else {
+                assert!(dropped.is_empty());
+                assert_eq!(prepared.request["seed"], 7);
+            }
         }
     }
 

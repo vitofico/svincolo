@@ -605,6 +605,17 @@ key_file = "{name}"
         path = "/v1/jobs/" + refused[2]["x-svincolo-job-id"]
         self.eventually(lambda: json.loads(self.request(port, path)[1])["state"] == "completed")
 
+    def test_jobs_cut_at_shutdown_keep_their_usage_record(self):
+        port, process = self.launch(self.config(server="drain_delay_s = 0\ngrace_s = 1"), SVINCOLO_BUFFER_LOGS="1")
+        self.script = {name: [(200, 6, {})] for name in ["one", "two"]}
+        for name in self.script:
+            self.post(port, name, **{"Prefer": "respond-async"})
+        self.eventually(lambda: len(self.calls) == 2)
+        process.send_signal(signal.SIGTERM)
+        self.assertEqual(process.wait(4), 0)
+        self.assertIn('"trigger":"grace_expired"', self.errors())
+        self.assertEqual([row["attempts"] for row in self.logged("native_usage")], [1, 1])
+
     def test_jobs_without_a_task_release_their_slot(self):
         port, _ = self.launch(self.config("max_concurrent = 1"))
         first = self.post(port, "first")[2]["x-svincolo-job-id"]

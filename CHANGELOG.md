@@ -58,6 +58,31 @@
   usage. `destination` and `response_end` have a new `dispatch_id`.
 - A caller waiting for its own limit no longer keeps others from free upstream
   slots. A client that accepts no data for 120 seconds is disconnected.
+- Managed Chat treats optional parameters set to null as omitted. Anthropic
+  routes drop and report `seed` and both penalties instead of refusing them, so
+  a fallback to Anthropic no longer fails on them. OpenAI schemas with numeric
+  limits, `minItems`, `maxItems` or a documented `format` stay in native mode.
+- Audio uploads may have `Content-Length` and `Content-Transfer-Encoding` on
+  their parts, as OkHttp sends them.
+- Usage is read from large base64 embeddings and long JSON answers, and text
+  and subtitle transcripts are priced by the uploaded duration. Many small
+  streams no longer exhaust the observation memory. This too can make spending
+  count toward caps that was unknown before.
+- Requests cut by a shutdown keep their usage records.
+- A background request keeps its age when it queues again after its upload. A
+  spending snapshot up to five seconds ahead of the router's clock is accepted.
+
+### Logs, metrics and planning
+
+- New `request_refused` events cover 401, 402, 403 and 503 refusals.
+  `admission_refused` names the caller, route and provider. `destination` adds
+  `error_code` and `queue_ms`.
+- New metrics: `svincolo_submissions`, `svincolo_queued_bytes`,
+  `svincolo_connections` and `svincolo_connections_refused_total`. Reaching the
+  connection limit and failing to accept connections are logged.
+- Configuration warnings are printed when serving starts and after each reload.
+- `check`, `matrix` and `plan` show automatic fallbacks. The text matrix has an
+  extra column only when a fallback is configured.
 
 ### Operator migration
 

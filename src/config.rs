@@ -487,6 +487,12 @@ impl Config {
         Self::load_snapshot(path).map(|(config, _)| config)
     }
 
+    pub fn print_warnings(&self) {
+        for warning in &self.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
+
     pub fn load_snapshot(path: &Path) -> Result<(Self, FileInputs), String> {
         Self::load_candidate(path, &mut None)
     }

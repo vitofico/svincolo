@@ -56,6 +56,10 @@ impl Kind {
 }
 
 impl Events {
+    pub(super) fn held(&self) -> usize {
+        self.line.capacity() + self.data.capacity()
+    }
+
     // Invalid billing data must not prevent a later provider error from being observed.
     pub(super) fn result(&self) -> Option<Units> {
         self.result.filter(|_| !self.invalid_usage)

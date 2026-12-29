@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 import runpy
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
@@ -21,6 +22,17 @@ Mock = runpy.run_path(str(ROOT / "scripts/mock-clients.py"))["Mock"]
 CHAT = "/v1/chat/completions"
 IMAGE = "/v1/images/generations"
 BASIC = {"model": "chat", "messages": [{"role": "user", "content": "synthetic input"}]}
+
+
+def logged(folder, event):
+    rows = map(json.loads, (folder / "events.log").read_text().splitlines())
+    return [row for row in rows if row["event"] == event]
+
+
+def gauges(folder):
+    path = folder / "metrics.prom"
+    text = path.read_text() if path.is_file() else ""
+    return {name: int(value) for name, value in map(str.split, text.splitlines())}
 
 
 def wait_for(predicate):
@@ -93,6 +105,7 @@ key_file="test.key"
                 line = proc.stderr.readline()
                 assert "listening on" in line, line
                 port = int(line.rsplit(":", 1)[1])
+                (folder / "port").write_text(str(port))
 
                 def call(path=CHAT, data=None, method="POST", headers=None):
                     conn = HTTPConnection("127.0.0.1", port, timeout=4)
@@ -131,10 +144,99 @@ class RuntimePolicy(unittest.TestCase):
                                             "app": {"example": 1}, "provider": {}}}}))
                     self.assertEqual(call()[0], 503 if stale else 402)
                     self.assertFalse(calls)
+                    [event] = logged(folder, "request_refused")
+                    self.assertTrue(event.pop("request_id"))
+                    self.assertEqual(event, {
+                        "event": "request_refused", "status": 503 if stale else 402,
+                        "code": "spend_state_unavailable" if stale else "spend_cap_reached",
+                        "caller": "example", "route": "chat"})
                     limits.write_text('{"app":{},"provider":{}}')
                     self.assertEqual(call()[0], 200)
                     self.assertEqual(call()[0], 429)
                     self.assertEqual(calls, [CHAT])
+
+    def test_permission_refusals_are_logged_without_the_key(self):
+        with router(caller='surface_grants={strict=["chat"],chat=["images"]}') as (call, calls, folder, proc, _):
+            for _ in range(3):
+                self.assertEqual(call(headers={"Authorization": "Bearer wrong-secret"})[0], 401)
+            self.assertEqual(call()[0], 403)
+            self.assertFalse(calls)
+            events = [(row["status"], row["code"], row["caller"], row["route"], row.get("suppressed"))
+                      for row in logged(folder, "request_refused")]
+            self.assertEqual(events, [(401, "caller_key_unknown", None, None, 0),
+                                      (403, "route_not_permitted", "example", "chat", None)])
+            self.assertNotIn("wrong-secret", (folder / "events.log").read_text())
+
+    def test_destination_names_the_router_error(self):
+        with router() as (call, calls, folder, _, mock):
+            self.assertEqual(call()[0], 200)
+            body = dict(BASIC, model="strict", response_format={"type": "json_schema", "json_schema": {
+                "schema": {"type": "object", "required": ["absent"], "properties": {"absent": {"const": 1}}}}})
+            self.assertEqual(call(data=body, headers={"x-svincolo-no-retry": "true"})[0], 502)
+            mock.shutdown()
+            mock.server_close()
+            self.assertEqual(call()[0], 502)
+            self.assertEqual([row["error_code"] for row in logged(folder, "destination")],
+                             [None, "invalid_output", "upstream_unreachable"])
+
+    def test_queue_time_and_held_bytes_are_reported(self):
+        gate = threading.Event()
+        with router(upstream="max_concurrent=1\nqueue_limit=2\nmax_wait_ms=4000",
+                    on_call=lambda: gate.wait(4)) as (call, calls, folder, *_):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                try:
+                    results = [pool.submit(call)]
+                    wait_for(lambda: len(calls) == 1)
+                    results.append(pool.submit(call))
+                    wait_for(lambda: gauges(folder).get("svincolo_queued") == 1)
+                    held = gauges(folder)
+                    self.assertGreater(held["svincolo_queued_bytes"], 0)
+                    self.assertEqual(held["svincolo_connections"], 2)
+                    # Only durable mode receives requests outside the active slots.
+                    self.assertEqual(held["svincolo_submissions"], 0)
+                finally:
+                    gate.set()
+                self.assertEqual([result.result()[0] for result in results], [200, 200])
+            wait_for(lambda: gauges(folder)["svincolo_queued_bytes"] == 0)
+            first, second = [row["queue_ms"] for row in logged(folder, "destination")]
+            self.assertLess(first, 50)
+            self.assertGreaterEqual(second, 100)
+
+    def test_refused_connections_are_counted_and_logged(self):
+        with router(server="max_in_flight=1\nmax_connections=2") as (_, _calls, folder, proc, _mock):
+            assert proc.stderr is not None
+            port = folder / "port"
+            address = ("127.0.0.1", int(port.read_text()))
+            sockets = [socket.create_connection(address) for _ in range(2)]
+            try:
+                for _ in range(2):
+                    with socket.create_connection(address, timeout=2) as extra:
+                        self.assertEqual(extra.recv(1), b"")
+                wait_for(lambda: gauges(folder).get("svincolo_connections_refused_total") == 2)
+                self.assertEqual(gauges(folder)["svincolo_connections"], 2)
+            finally:
+                for held in sockets:
+                    held.close()
+            proc.terminate()
+            lines = [line for line in proc.stderr if "refusing connections" in line]
+            self.assertEqual(lines, ["svincolo: refusing connections above server.max_connections = 2\n"])
+
+    def test_configuration_warnings_reach_the_log(self):
+        with router(upstream="queue_limit=2\nmax_wait_ms=0") as (_, _calls, folder, proc, _mock):
+            assert proc.stderr is not None
+            status = folder / "status.json"
+            wait_for(status.is_file)
+            config = folder / "test.toml"
+            config.write_text(config.read_text().replace('routes=["*"]\n', ""))
+            proc.send_signal(signal.SIGHUP)
+            wait_for(lambda: json.loads(status.read_text())["generation"] == 2)
+            proc.terminate()
+            lines = proc.stderr.read().splitlines()
+            reload = lines.index("svincolo: configuration reloaded")
+            for printed, omitted in [(lines[:reload], False), (lines[reload + 1:], True)]:
+                warnings = " ".join(line for line in printed if line.startswith("warning: "))
+                self.assertIn("max_wait_ms", warnings)
+                self.assertEqual("omits routes" in warnings, omitted)
 
     def test_media_bounds_methods_and_limits(self):
         with router() as (call, calls, _, _, _):
@@ -277,7 +379,8 @@ surfaces={{chat="managed"}}
     @staticmethod
     def structured():
         schema = {"type": "json_schema", "json_schema": {"name": "sample", "strict": True,
-                  "schema": {"type": "object", "properties": {}, "additionalProperties": False}}}
+                  "schema": {"type": "object", "additionalProperties": False, "properties": {
+                      "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 3}}}}}
         return dict(BASIC, model="strict", response_format=schema)
 
     def test_format_fallback_shares_initial_deadline(self):
@@ -340,8 +443,12 @@ surfaces={{chat="managed"}}
                         self.assertEqual(first.result()[0], 200)
                 rows = (root / "events.log").read_text()
                 self.assertNotIn("synthetic input", rows)
-                self.assertEqual([r["constraint"] for r in map(json.loads, rows.splitlines())
-                                  if r["event"] == "admission_refused"], [reason])
+                [event] = logged(root, "admission_refused")
+                self.assertEqual(event["constraint"], reason)
+                self.assertEqual(event["caller"], "example")
+                # A full server refuses before it reads which model is meant.
+                route = {"active_slots": None, "managed_work_bytes": "strict"}.get(reason, "chat")
+                self.assertEqual((event["route"], event["provider"]), (route, route and "provider"))
 
     def test_shutdown_summaries(self):
         for trigger in ("drained", "second_signal", "grace_expired"):
@@ -363,6 +470,28 @@ surfaces={{chat="managed"}}
                         self.assertEqual(summary[0]["trigger"], trigger)
                         if trigger == "drained":
                             self.assertEqual((summary[0]["active"], summary[0]["queued"]), (0, 0))
+                    finally:
+                        gate.set()
+
+    def test_cut_requests_keep_their_usage_record(self):
+        for second_signal in (False, True):
+            gate = threading.Event()
+            with self.subTest(second_signal=second_signal), \
+                    router(buffered=True, on_call=lambda: gate.wait(6)) as (call, calls, _, proc, _mock):
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    try:
+                        for _ in range(3):
+                            pool.submit(call)
+                        wait_for(lambda: len(calls) == 3)
+                        proc.terminate()
+                        if second_signal:
+                            time.sleep(.15)
+                            proc.send_signal(signal.SIGINT)
+                        proc.wait(timeout=4)
+                        assert proc.stdout is not None
+                        events = [json.loads(row) for row in proc.stdout]
+                        self.assertEqual([row["attempts"] for row in events if row["event"] == "native_usage"],
+                                         [1, 1, 1])
                     finally:
                         gate.set()
 

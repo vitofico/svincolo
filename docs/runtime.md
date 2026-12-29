@@ -36,6 +36,7 @@ not erase earlier attempts.
 
 Queue ordering considers upload phase, priority, running calls per caller
 and the original ticket. Aging improves eligibility at the next selection.
+It counts from the first wait, including a wait during the upload.
 It cannot guarantee service while a slot or rate credit is unavailable.
 The byte budget covers retained payloads and managed workspace. Transport
 frames, allocation overhead, observer memory and transient copies also use
@@ -58,7 +59,8 @@ The estimate is a policy input. The gateway does not predict actual charges.
 It considers the estimate only with a hard monetary cap, for both application
 and provider scopes. Each admitted attempt adds its estimate. An observed
 total at the cap blocks new work. Hard caps require a snapshot no older than
-120 seconds covering the active period. A missing required count fails closed.
+120 seconds, and at most five seconds ahead of the router's clock, covering
+the active period. A missing required count fails closed.
 Reported token totals can omit unmeasured usage.
 
 A process-local table holds at most 32768 outstanding request IDs. Priced IDs
@@ -79,7 +81,7 @@ Keep the router's configuration and spend mounts read-only.
 | Variable | Output |
 |---|---|
 | `SVINCOLO_STATUS_FILE` | JSON with last attempt and success epoch seconds, process generation, applied and rejected TOML SHA-256 values and rejection reason. Mount the same file read-only for the editor. |
-| `SVINCOLO_METRICS_FILE` | Prometheus text about once per second. Prefer a local temporary filesystem. Gauges cover active and queued requests, buffered bytes and observation memory. Counters track attempts, unknown usage, rejections, response outcomes, log pressure and first-byte timing. |
+| `SVINCOLO_METRICS_FILE` | Prometheus text about once per second. Prefer a local temporary filesystem. Gauges cover active and queued requests, open connections, requests being received in durable mode (`submissions`), buffered bytes, bytes held in the queue (`queued_bytes`) and observation memory. Counters track attempts, unknown usage, rejections, refused connections, response outcomes, log pressure and first-byte timing. |
 | `SVINCOLO_BUFFER_LOGS=1` | Dedicated stdout writer, bounded to 1024 records plus the active write. Default logging is synchronous. |
 
 The generation starts again at process startup. A digest identifies TOML
@@ -88,18 +90,33 @@ its writer. Check process health and timestamps. Rejected reloads preserve
 the prior configuration. A signal or the next poll retries rejected inputs.
 The database is opened only at startup. A reload that adds `tokens_per_minute`
 or `chat_fallbacks` without it, or removes every caller with it, is rejected.
+The warnings of `svincolo check` are also printed to stderr when serving starts
+and after each reload.
 
 With buffered logging the gateway reserves a usage record before allowing
 dispatch. On saturation, new calls receive 503 `accounting_backpressure`.
 Diagnostics can be dropped as headroom shrinks. Watch `svincolo_log_dropped_total`,
 `svincolo_log_refused_total` and `svincolo_log_write_errors_total`.
 Stop accepting traffic if a sink fails. The shutdown grace bounds normal
-flushing. A failed pipe, forced stop or process crash may still lose records.
+flushing. Requests that are cut when the grace expires, on a second signal or
+when the database session is lost get up to one more second to write their
+usage records. A failed pipe, forced stop or process crash may still lose records.
 No persistent spool is created.
 
 For a 429, match `admission_refused` to the request ID. The constraint separates
 active slots, queue slots, queued bytes, request bytes and managed work bytes.
-`destination` describes the response head. `response_end` describes the
+The caller, route and provider are null when the refusal came before they were
+known. `request_refused` names the status, code, caller and route of a 401, 402,
+403 or 503 that the router answered without calling a provider. It omits
+refusals while draining and readiness probes. Refused keys are logged at most
+once per minute, with the number left out in between as `suppressed`. When
+`max_connections` is reached, stderr says so at most once per minute and
+`svincolo_connections_refused_total` counts every refused connection.
+
+`destination` describes the response head. Its `error_code` is the router's own
+error, such as `upstream_unreachable` or `invalid_output`, and null for an
+answer from the provider. `queue_ms` is the part of `duration_ms` spent waiting
+in the in-memory queue. It excludes the time a durable job was stored. `response_end` describes the
 observed body lifecycle, including protocol errors, read errors, a local-only
 cut or an incomplete drop. Completion means transport completion with no
 observed failure. It does not certify a valid answer or delivery to the user.
@@ -135,7 +152,7 @@ in `observation_skipped`:
 |---|---|
 | `provider_status` | The provider returned an error. |
 | `content_encoding`, `format_or_length` | The answer is compressed or in a form that is not inspected. |
-| `observation_budget` | Too many answers were inspected at once. |
+| `observation_budget` | The answers inspected at once held too much memory. |
 | `too_large` | The answer outgrew the inspection buffer. |
 | `length_mismatch`, `incomplete_stream` | The answer ended early or did not match its declared length. |
 | `invalid_usage` | The usage block was malformed or inconsistent. |

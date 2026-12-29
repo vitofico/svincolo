@@ -3,8 +3,11 @@
 use serde_json::json;
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
@@ -14,6 +17,27 @@ static COMPLETED: AtomicU64 = AtomicU64::new(0);
 static INTERRUPTED: AtomicU64 = AtomicU64::new(0);
 static FIRST_BYTE_US: AtomicU64 = AtomicU64::new(0);
 static FIRST_BYTE_COUNT: AtomicU64 = AtomicU64::new(0);
+pub static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+pub static CONNECTIONS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Lets one line through per minute where clients decide how many there are.
+pub struct Throttle(Mutex<(Option<Instant>, u64)>);
+impl Throttle {
+    pub const fn new() -> Self {
+        Self(Mutex::new((None, 0)))
+    }
+    /// The number of lines held back since the last one, if one may pass now.
+    pub fn pass(&self, now: Instant) -> Option<u64> {
+        let (last, held) = &mut *self.0.lock().unwrap();
+        if last.is_some_and(|at| now.duration_since(at) < Duration::from_secs(60)) {
+            *held += 1;
+            return None;
+        }
+        *last = Some(now);
+        Some(std::mem::take(held))
+    }
+}
+
 pub fn usage(attempts: u8, known: u8) {
     UNKNOWN.fetch_add(u64::from(attempts.saturating_sub(known)), Relaxed);
 }
@@ -45,26 +69,23 @@ async fn publish(path: &Path, bytes: &[u8]) -> bool {
     true
 }
 
-pub async fn metrics(
-    path: &Path,
-    active: usize,
-    queued: usize,
-    buffered: usize,
-    observed: usize,
-    durable: &str,
-) {
+pub async fn metrics(path: &Path, gauges: &[(&str, usize)], durable: &str) {
     let mut text = String::new();
+    for (name, value) in gauges {
+        text.push_str(&format!("svincolo_{name} {value}\n"));
+    }
     for (name, value) in [
-        ("active", active as u64),
+        ("connections", CONNECTIONS.load(Relaxed)),
+        (
+            "connections_refused_total",
+            CONNECTIONS_REFUSED.load(Relaxed),
+        ),
         ("log_dropped_total", crate::output::DROPPED.load(Relaxed)),
         ("log_refused_total", crate::output::REFUSED.load(Relaxed)),
         (
             "log_write_errors_total",
             crate::output::FAILED.load(Relaxed),
         ),
-        ("queued", queued as u64),
-        ("buffered_bytes", buffered as u64),
-        ("observation_bytes", observed as u64),
         ("attempts_total", ATTEMPTS.load(Relaxed)),
         ("unknown_usage_total", UNKNOWN.load(Relaxed)),
         ("rejections_total", REJECTED.load(Relaxed)),
@@ -186,5 +207,19 @@ impl Drop for Completion {
             let event = json!({"event":"response_end","request_id":self.id,"dispatch_id":self.dispatch_id,"outcome":self.outcome,"bytes":self.bytes,"duration_ms":self.started.elapsed().as_millis()});
             crate::output::diagnostic(event);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_throttled_line_counts_what_it_held_back() {
+        let throttle = Throttle::new();
+        let start = Instant::now();
+        let at = |seconds| throttle.pass(start + Duration::from_secs(seconds));
+        assert_eq!([at(0), at(1), at(59)], [Some(0), None, None]);
+        assert_eq!([at(60), at(61), at(300)], [Some(2), None, Some(1)]);
     }
 }
