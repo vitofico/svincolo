@@ -47,6 +47,7 @@ STALE_AFTER = timedelta(seconds=90)
 APPEARANCE_HASHES = (
     "eAtqB23/zxE4+3kwNPkM5UMH2IY18Ingq9j7OtGRE3I=",
     "IfqjIpuZCGjeAmvOHn7KmhtiyEhSe/fAz7r42wxTpZk=",
+    "FNFS2xALCUle7VHXdIbUyciD6iceddR0v88le/QhoOc=",
 )
 EVENTS = ("managed_chat_usage", "native_usage")
 EVENT_MARKERS = tuple(f'"{event}"'.encode() for event in EVENTS)
@@ -199,25 +200,28 @@ def warnings(problems):
             for k, n in sorted(problems.items())]
 
 
-def collect_stream(db, api, name, uid, generation, previous):
+def collect_stream(db, api, name, uid, generation, previous, *, created=0, terminated=False):
+    """Read one container log. Return whether it was still there."""
     cursor, done = db.execute(
         "SELECT latest, previous_done FROM streams WHERE uid = ? AND generation = ?",
         (uid, generation),
     ).fetchone() or (None, False)
-    if previous and done:
-        return
+    if done:
+        return False
     latest = datetime.fromisoformat(cursor) if cursor else None
     since = (latest - OVERLAP).isoformat() if latest and not previous else None
+    gone = False
     try:
         response = api.logs(name, previous, since)
     except HTTPError as error:
         # The kubelet answers 400 once the earlier container's log is gone,
-        # as after a node reboot: nothing is left to read, now or later.
-        if not (previous and error.code == 400):
+        # as after a node reboot or an eviction: nothing is left to read, now or later.
+        if not ((previous or terminated) and error.code == 400):
             raise
-        # No cursor means no verified starting point for the missing generation.
-        note_issue(db, "previous log unavailable", int(latest.timestamp()) if latest else 0,
+        # Without a cursor the missing log can start as early as the pod.
+        note_issue(db, "previous log unavailable", int(latest.timestamp()) if latest else created,
                    int(datetime.now(UTC).timestamp()) + 1, f"gap:{uid}:{generation}".encode())
+        gone = True
         response = io.BytesIO()
     with db, response:
         for line in response:
@@ -238,7 +242,8 @@ def collect_stream(db, api, name, uid, generation, previous):
             ON CONFLICT(uid, generation) DO UPDATE SET
                 latest = excluded.latest,
                 previous_done = MAX(previous_done, excluded.previous_done)
-        """, (uid, generation, latest.isoformat() if latest else None, int(previous)))
+        """, (uid, generation, latest.isoformat() if latest else None, int(previous or gone)))
+    return not gone
 
 
 def collect(db, api):
@@ -246,6 +251,8 @@ def collect(db, api):
     observed = False
     for pod in api.pods():
         metadata = pod["metadata"]
+        stamp = metadata.get("creationTimestamp")
+        created = int(datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()) if stamp else 0
         statuses = pod.get("status", {}).get("containerStatuses", [])
         for status in statuses:
             if status["name"] != api.container:
@@ -256,9 +263,10 @@ def collect(db, api):
             last = db.execute("SELECT generation, latest FROM streams WHERE uid=? "
                               "ORDER BY generation DESC LIMIT 1", (metadata["uid"],)).fetchone()
             if last and generation > last[0] + 1:
-                start = int(datetime.fromisoformat(last[1]).timestamp()) if last[1] else 0
-                note_issue(db, "skipped container logs", start, int(datetime.now(UTC).timestamp()) + 1,
-                           f"skipped:{metadata['uid']}:{last[0]}:{generation}".encode())
+                start = int(datetime.fromisoformat(last[1]).timestamp()) if last[1] else created
+                with db:
+                    note_issue(db, "skipped container logs", start, int(datetime.now(UTC).timestamp()) + 1,
+                               f"skipped:{metadata['uid']}:{last[0]}:{generation}".encode())
             streams = []
             if generation:
                 streams.append((generation - 1, True))
@@ -266,8 +274,9 @@ def collect(db, api):
                 streams.append((generation, False))
             for ordinal, previous in streams:
                 try:
-                    collect_stream(db, api, metadata["name"], metadata["uid"], ordinal, previous)
-                    observed = observed or not previous
+                    found = collect_stream(db, api, metadata["name"], metadata["uid"], ordinal, previous,
+                                           created=created, terminated="terminated" in state)
+                    observed = observed or (found and not previous)
                 except (OSError, HTTPException) as error:
                     stream = "previous" if previous else "current"
                     errors.add(f"{stream} log read: {error_kind(error)}")
@@ -288,7 +297,7 @@ def render_to(db, start, end, period_args, output):
             events.write(line + "\n")
         events.seek(0)
         subprocess.run([sys.executable, "-B", RENDERER, "--html", *period_args, "--prices", PRICE_TABLE],
-                       stdin=events, stdout=output, stderr=subprocess.DEVNULL, check=True, timeout=60)
+                       stdin=events, stdout=output, stderr=subprocess.PIPE, check=True, timeout=60)
 
 
 def daily_totals(pricing, rates, lines):
@@ -450,6 +459,8 @@ def load_renderer(path):
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 30  # A silent client must not keep its thread forever.
+
     def log_message(self, *_):
         pass
 
@@ -474,6 +485,8 @@ class Handler(BaseHTTPRequestHandler):
         refresh = self.server.refresh
         now = datetime.now(UTC)
         status = 503
+        problem = None
+        busy = False
         page = None
         if refresh.rendered:
             try:
@@ -482,33 +495,39 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         first = now.replace(day=1).date()
         last = now.date()
+        shown = first, last
         notices = list(refresh.notices)
         if params:
             try:
                 if set(params) != {"start", "end"} or any(len(v) != 1 for v in params.values()):
                     raise ValueError
-                first, last = (datetime.strptime(params[k][0], "%Y-%m-%d").date() for k in ("start", "end"))
+                first, last = shown = tuple(datetime.strptime(params[k][0], "%Y-%m-%d").date() for k in ("start", "end"))
                 if first > last:
                     raise ValueError
                 start = datetime.combine(first, datetime.min.time(), UTC)
                 end = datetime.combine(last + timedelta(days=1), datetime.min.time(), UTC)
             except (ValueError, OverflowError):
-                self.send_error(400, "Choose a valid start and end date")
-                return
-            if not RANGE_SLOTS.acquire(blocking=False):
-                self.send_error(503, "Report generation is busy")
-                return
+                # Keep what was submitted in the form, so that it can be corrected.
+                shown = tuple(params.get(k, [day])[0] for k, day in zip(("start", "end"), shown))
+                problem = 400, "Choose a valid start date and an end date on or after it."
+        if params and not problem:
+            busy = not RANGE_SLOTS.acquire(blocking=False)
+            if busy:
+                problem = 503, "Other reports are being generated. Try again in a few seconds."
+        if params and not problem:
             try:
                 with closing(sqlite3.connect(f"file:{DATA}/usage.sqlite3?mode=ro", uri=True)) as reader, tempfile.TemporaryFile(dir=REPORT.parent) as output:
                     render_to(reader, start, end, ["--dates", first.isoformat(), last.isoformat()], output)
                     output.seek(0)
-                    page = output.read().decode()
                     notices = warnings(coverage(reader, start, end))
-            except (OSError, sqlite3.Error, subprocess.SubprocessError):
-                self.send_error(503, "Report generation unavailable")
-                return
+                    page = output.read().decode()
+            except (OSError, sqlite3.Error, subprocess.SubprocessError) as error:
+                print(f"cost-ui: range report failed ({error_kind(error)})", file=sys.stderr, flush=True)
+                problem = 503, "The report for these dates could not be generated. Check the collector log."
             finally:
                 RANGE_SLOTS.release()
+        if problem:
+            notices.insert(0, problem[1] + (" The figures below are for the current month." if page else ""))
         message = ""
         if page is None:
             try:
@@ -522,17 +541,14 @@ class Handler(BaseHTTPRequestHandler):
                     "<p>The collector has yet to produce a report.</p></main></html>"
                 )
         else:
-            age = now - refresh.rendered if refresh.rendered else timedelta.max
-            clock = refresh.rendered.strftime("%Y-%m-%d %H:%M:%S UTC") if refresh.rendered else "pending"
-            if refresh.complete and age <= STALE_AFTER:
+            clock = f"{refresh.rendered:%Y-%m-%d %H:%M:%S UTC}" if refresh.rendered else ""
+            if not refresh.rendered:
+                message = "The first collection has not finished yet."
+            elif refresh.complete and now - refresh.rendered <= STALE_AFTER:
                 status = 200
                 message = f"Last refreshed {clock}."
             else:
-                age_seconds = max(0, int(age.total_seconds()))
-                message = (
-                    f"Collection is stale or incomplete. Snapshot refreshed {clock} "
-                    f"({age_seconds:,} seconds ago)."
-                )
+                message = f"Collection is stale or incomplete. Snapshot refreshed {clock}."
         if os.environ.get("SVINCOLO_SPEND_DIR"):
             try:
                 notices.extend(spend.alerts(spend.read("limits.json"), spend.read("usage.json")))
@@ -543,19 +559,24 @@ class Handler(BaseHTTPRequestHandler):
             renderer = load_renderer(RENDERER)
             digest = base64.b64encode(hashlib.sha256(renderer.REPORT_SCRIPT.encode()).digest()).decode()
             hashes = (digest, *hashes)
-            page = renderer.render_live(page, first if message else None, last if message else None,
+            page = renderer.render_live(page, *(shown if message else (None, None)),
                                         message, status != 200, notices, os.environ.get("ALIAS_EDITOR_URL"),
                                         refreshed_at=refresh.rendered)
         except (OSError, ImportError, AttributeError):
             status = 503
+        if problem:
+            status = problem[0]
         body = page.encode("utf-8")
         self.send_response(status)
+        if busy:
+            self.send_header("Retry-After", "5")
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy",
                          "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; "
+                         "form-action 'self'; frame-ancestors 'none'; base-uri 'none'; "
                          "script-src " + " ".join(f"'sha256-{digest}'" for digest in hashes))
         self.end_headers()
         if self.command == "GET":
@@ -566,7 +587,12 @@ def error_kind(error):
     if isinstance(error, HTTPError):
         return f"HTTP {error.code}"
     if isinstance(error, subprocess.CalledProcessError):
-        return f"renderer exit {error.returncode}"
+        # The renderer ends with one line of fixed text and price labels. A traceback may hold more.
+        reason = (error.stderr or b"").decode(errors="replace").strip().rpartition("\n")[2]
+        detail = reason.removeprefix("cost-report: ") if reason.startswith("cost-report: ") else ""
+        return f"renderer exit {error.returncode}" + (f", {detail}" if detail else "")
+    if isinstance(error, ValueError) and isinstance(error, load_renderer(RENDERER).PriceError):
+        return str(error)
     if isinstance(error, OSError) and error.errno is not None:
         return f"{type(error).__name__} (errno {error.errno})"
     return type(error).__name__
@@ -586,6 +612,20 @@ def retention(db, now, days, apply):
             if apply:
                 db.execute("DELETE " + statement, (limit,))
     return result
+
+
+def list_issues(db):
+    rows = db.execute("SELECT digest, kind, start_s, end_s FROM issues WHERE end_s > 0 ORDER BY start_s, digest")
+    def utc(stamp):
+        return datetime.fromtimestamp(min(stamp, load_renderer(RENDERER).MAX_TIMESTAMP), UTC).isoformat()
+    return [dict(digest=digest, kind=kind, start=utc(start), end=utc(end)) for digest, kind, start, end in rows]
+
+
+def resolve_issue(db, digest):
+    """Keep the digest, so that reading the same log again does not reopen the issue."""
+    with db:
+        return db.execute("UPDATE issues SET start_s = 0, end_s = 0 WHERE digest = ? AND end_s > 0",
+                          (digest,)).rowcount == 1
 
 
 def import_logs(db, paths, now):
@@ -618,15 +658,23 @@ def standalone():
     prune.add_argument("--data-dir", type=Path, required=True)
     prune.add_argument("--retain-days", type=int, required=True)
     prune.add_argument("--apply", action="store_true")
+    issues = commands.add_parser("issues", help="list open ledger issues or resolve one after reconciliation")
+    issues.add_argument("--data-dir", type=Path, required=True)
+    issues.add_argument("--resolve", metavar="DIGEST", help="stop this issue from blocking spending totals")
     args = parser.parse_args()
     now = datetime.now(UTC)
     database = args.data_dir / "usage.sqlite3"
     try:
-        if args.command == "prune":
+        if args.command in ("prune", "issues"):
             if not database.exists():
-                raise ValueError("usage database does not exist")
+                parser.exit(2, "cost-ui: usage database does not exist\n")
             with closing(connect(database)) as db:
-                print(json.dumps(retention(db, now, args.retain_days, args.apply)))
+                if args.command == "prune":
+                    print(json.dumps(retention(db, now, args.retain_days, args.apply)))
+                    return
+                if args.resolve and not resolve_issue(db, args.resolve):
+                    parser.exit(2, "cost-ui: no open issue has this digest\n")
+                print(json.dumps(list_issues(db), indent=2, ensure_ascii=False))
             return
         args.data_dir.mkdir(parents=True, exist_ok=True)
         spend.DIR = args.spend_dir

@@ -1,12 +1,21 @@
 import base64
+from contextlib import contextmanager
+import http.client
 import importlib.util
+import io
 from pathlib import Path
 import re
 import runpy
+import socket
+import sys
+import tempfile
+from threading import Thread
 import time
 import tomllib
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 
 spec = importlib.util.spec_from_file_location(
@@ -44,6 +53,52 @@ default_max_tokens = 8192
 validation_retries = 1
 surfaces = { chat = "managed", responses = "raw" }
 '''
+
+
+LOGIN = {"Authorization": "Basic " + base64.b64encode(b"operator:fixture").decode()}
+
+
+@contextmanager
+def budgets(**used):
+    """An editor and a spending directory with the same recorded usage in every period."""
+    with tempfile.TemporaryDirectory() as d, patch.dict(editor.os.environ, {"SVINCOLO_SPEND_DIR": d}):
+        module = SimpleNamespace(**runpy.run_path(str(Path(__file__).resolve().parents[1] / "deploy/cost-ui/spend.py")))
+        module.initialize()
+        window = dict(app=used, provider={}, app_tokens={}, app_unknown={}, end=1793491200)
+        module.atomic("usage.json", {"periods": dict.fromkeys(module.PERIODS, window)})
+        obj = object.__new__(editor.Handler)
+        obj.send = Mock()
+        log = io.StringIO()
+        with patch.dict(sys.modules, {"spend": module}), patch("sys.stdout", log), \
+                patch.object(editor, "kubernetes", return_value=("1", CONFIG, {})):
+            yield obj, module, log
+
+
+@contextmanager
+def serving():
+    """The real server, a login and a log. Kubernetes answers with CONFIG unless a test changes it."""
+    with tempfile.TemporaryDirectory() as d:
+        digest = Path(d) / "digest"
+        digest.write_text(editor.hashlib.sha256(b"operator:fixture").hexdigest())
+        server = editor.ThreadingHTTPServer(("127.0.0.1", 0), editor.Handler)
+        log = io.StringIO()
+        with server, patch.object(editor, "DIGEST", digest), patch("sys.stdout", log), \
+                patch.object(editor, "LOGIN_FAILURES", editor.LoginFailures()), \
+                patch.object(editor, "kubernetes", return_value=("1", CONFIG, {})) as kubernetes:
+            Thread(target=server.serve_forever, daemon=True).start()
+
+            def call(method="GET", body=None, **headers):
+                link = http.client.HTTPConnection(*server.server_address, timeout=5)
+                link.request(method, editor.PATH, body, {**LOGIN, **headers})
+                response = link.getresponse()
+                text = response.read().decode()
+                link.close()
+                return response, text
+
+            try:
+                yield call, kubernetes, log, server.server_address
+            finally:
+                server.shutdown()
 
 
 class AliasEditorTest(unittest.TestCase):
@@ -294,7 +349,11 @@ surfaces = { chat = "managed" }
             self.assertEqual(obj.send.call_args.args[0],409)
             self.assertNotIn("fixture-value",obj.send.call_args.args[1])
         self.assertNotIn("fixture-value",log.getvalue())
-        self.assertEqual([editor.json.loads(x)["outcome"] for x in log.getvalue().splitlines()], ["saved","conflict"])
+        saved, conflict = map(editor.json.loads, log.getvalue().splitlines())
+        self.assertEqual((saved["outcome"], conflict["outcome"]), ("saved", "conflict"))
+        self.assertEqual(saved["from"], {"upstream_model": "sol", "follows": None})
+        self.assertEqual(saved["to"], {"upstream_model": "haiku", "follows": "haiku"})
+        self.assertNotIn("to", conflict)
 
     def test_worker_staging_and_create_audit(self):
         from unittest.mock import Mock
@@ -313,6 +372,7 @@ key_file = "openai.key"
             obj.submit(dict(action="create", name="notes", model="sol", revision="1", confirm="yes"))
             obj.submit(dict(action="provider_key", name="openai", api_key="fixture-value", revision="2"))
         self.assertEqual(obj.send.call_args.args[0], 303)
+        self.assertEqual(obj.send.call_args.kwargs["Location"], editor.PATH + "?key-submitted=key-openai")
         self.assertNotIn("fixture-value", log.getvalue())
         entries = [editor.json.loads(x) for x in log.getvalue().splitlines()]
         self.assertEqual([(e["operation"], e["outcome"]) for e in entries],
@@ -358,8 +418,10 @@ key_file = "openai.key"
         obj = object.__new__(editor.Handler)
         obj.send = Mock()
         obj.authorized = lambda: True
+        obj.command = "POST"
         obj.headers = {"Origin": "https://elsewhere.example"}
-        obj.do_POST()
+        with patch("sys.stdout", io.StringIO()):
+            obj.do_POST()
         self.assertEqual(obj.send.call_args.args[0], 403)
         self.assertIn("ALIAS_ORIGIN", obj.send.call_args.args[1])
 
@@ -399,6 +461,129 @@ key_file = "openai.key"
                 html = editor.budget_forms({})
                 self.assertIn("App · anonymous", html)
                 self.assertNotIn("Caps without a matching", html)
+
+    def test_errors_point_to_the_failing_field(self):
+        def rejected(html):
+            alert, = re.findall(r'<p id="form-error".*?</p>', html)
+            self.assertEqual(html.count('aria-invalid="true"'), 1)
+            self.assertEqual(html.count('id="field-error"'), 1)
+            element, = re.findall(r'<(?:input|select)[^>]*aria-invalid="true"[^>]*>', html)
+            return alert, element
+
+        with budgets() as (obj, module, _):
+            form = dict(action="budget", scope="app", name="spunto", period="week", soft="abc", hard="",
+                        token_soft="", token_hard="", revision=module.revision(module.read("limits.json")))
+            for change, field, label in [({}, "soft", "Soft USD"), ({"soft": "", "token_hard": "1.5"}, "token_hard", "Hard tokens")]:
+                obj.submit({**form, **change})
+                status, html = obj.send.call_args.args
+                self.assertEqual(status, 400)
+                alert, element = rejected(html)
+                self.assertIn(f'<a href="#cap-app-spunto">App spunto · {label}</a>', alert)
+                self.assertIn(f'name="{field}"', element)
+                self.assertIn("for app spunto", element)
+                self.assertIn('id="cap-app-spunto"', html)
+            for change, field, target in [
+                    (dict(action="create", name="Bad", model="sol"), "name", "create-alias"),
+                    (dict(action="update", name="high", model="latest/none"), "model", "alias-high")]:
+                obj.submit(dict(change, revision="1"))
+                html = obj.send.call_args.args[1]
+                alert, element = rejected(html)
+                self.assertIn(f'<a href="#{target}">', alert)
+                self.assertIn(f'id="{target}"', html)
+                self.assertIn(f'name="{field}"', element)
+            # A name that matches no card is not echoed as a link.
+            obj.submit({**form, "name": "<other>"})
+            self.assertNotIn("other", obj.send.call_args.args[1])
+
+    def test_cap_review_compares_values_and_warns_about_refusals(self):
+        with budgets(spunto=5_000_000) as (obj, module, log):
+            def submit(**change):
+                obj.submit(dict(dict(action="budget", scope="app", name="spunto", period="month", soft="", hard="50",
+                                     token_soft="", token_hard="", revision=module.revision(module.read("limits.json"))), **change))
+                return obj.send.call_args
+
+            result = submit()
+            self.assertEqual(result.args[0], 303)
+            self.assertTrue(result.kwargs["Location"].endswith("?saved=cap-app-spunto"))
+            review = submit(hard="4").args[1]
+            for text in ("<b>Before</b> · month caps · Soft USD unlimited · Hard USD 50", "Hard USD 4 ",
+                         "Recorded · $5 and 0 tokens this month", "New calls will be refused until <time", "2026-11-01"):
+                self.assertIn(text, review)
+            self.assertNotIn("refused until", submit(soft="4", hard="9").args[1])
+            self.assertIn("until this cap is raised or removed", submit(hard="0").args[1])
+            submit(hard="4", confirm="yes")
+        first, second = map(editor.json.loads, log.getvalue().splitlines())
+        self.assertIsNone(first["from"])
+        self.assertEqual((second["from"]["hard"], second["to"]["hard"]), (50_000_000, 4_000_000))
+
+    def test_saved_notice_is_shown_in_its_card(self):
+        with budgets():
+            def notice_in(target):
+                html = editor.page(CONFIG, "1", "Spending cap saved.", target=target)
+                self.assertEqual(html.count('role="status"'), 1)
+                return html.split('role="status"')[0].rpartition("<section")[2]
+            self.assertIn('id="cap-app-spunto"', notice_in("cap-app-spunto"))
+            for unknown in ("", "cap-app-gone"):
+                self.assertNotIn("budget-card", notice_in(unknown))
+
+    def test_failures_are_logged_and_lead_back_to_the_editor(self):
+        form = {"Content-Type": "application/x-www-form-urlencoded", "Origin": "http://localhost:8082"}
+        gone = HTTPError("https://example.invalid", 403, "private details", http.client.HTTPMessage(), None)
+        with serving() as (call, kubernetes, log, _):
+            self.assertEqual(call()[0].status, 200)
+            self.assertEqual(log.getvalue(), "")
+
+            def check(status, entry, *args, broken=None, **headers):
+                log.seek(log.truncate(0))
+                kubernetes.side_effect = broken
+                response, html = call(*args, **headers)
+                self.assertEqual(response.status, status)
+                self.assertEqual(response.headers["Retry-After"], "10" if status == 503 else None)
+                for part in ("<title>", 'lang="en"', f'<a href="{editor.PATH}">'):
+                    self.assertIn(part, html)
+                self.assertNotIn("private details", html + log.getvalue())
+                events = [editor.json.loads(line) for line in log.getvalue().splitlines()]
+                self.assertEqual([{k: v for k, v in e.items() if k != "time"} for e in events], [entry] if entry else [])
+
+            def event(method, **fields):
+                return dict(event="editor_error", method=method, **fields)
+
+            body = "action=update&name=high&model=latest/haiku&revision=1&confirm=yes"
+            check(503, event("GET", status=403), broken=gone)
+            check(503, event("GET", error="TimeoutError"), broken=TimeoutError())
+            check(503, event("POST", status=403), "POST", body, broken=gone, **form)
+            check(503, event("POST", error="TimeoutError"), "POST", body, broken=TimeoutError(), **form)
+            check(400, event("POST", error="KeyError"), "POST", "action=update", **form)
+            check(403, event("POST", error="unexpected_form"), "POST", body)
+            check(403, event("POST", error="unknown_origin", origin="https://elsewhere.example"), "POST", body,
+                  **dict(form, Origin="https://elsewhere.example"))
+            check(401, None, Authorization="")
+            check(401, dict(event="login_failed", peer="127.0.0.1", count=1), Authorization="Basic d3Jvbmc=")
+            check(401, None, Authorization="Basic d3Jvbmc=")
+            with patch.object(editor.time, "monotonic", return_value=time.monotonic() + 61):
+                check(401, dict(event="login_failed", peer="127.0.0.1", count=2), Authorization="Basic d3Jvbmc=")
+
+    def test_silent_clients_are_disconnected(self):
+        head = (f"POST {editor.PATH} HTTP/1.0\r\nAuthorization: {LOGIN['Authorization']}\r\nOrigin: http://localhost:8082\r\n"
+                "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 99\r\n\r\naction=")
+        with patch.object(editor.Handler, "timeout", .2), serving() as (call, _, _, address):
+            for sent, answer in [(b"", b""), (head.encode(), b"HTTP/1.0 408 ")]:
+                with socket.create_connection(address, timeout=5) as link:
+                    link.sendall(sent)
+                    with link.makefile("rb") as stream:
+                        self.assertEqual(stream.read()[:len(answer) or None], answer)
+            self.assertEqual(call()[0].status, 200)
+
+    def test_external_links_do_not_reveal_the_operator_host(self):
+        report = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/cost-report.py"))
+        output = io.StringIO()
+        with patch("sys.stdout", output):
+            report["write_html"]("2026-11", {}, 0)
+        for html in (editor.page(CONFIG.replace('"sol"', '"gpt-6.2-sol"'), "1"), output.getvalue()):
+            links = re.findall(r'<a [^>]*href="https?://[^>]*>', html)
+            self.assertTrue(links)
+            for link in links:
+                self.assertIn('rel="noreferrer"', link)
 
     def test_app_token_and_comma_caps_round_trip(self):
         from types import SimpleNamespace

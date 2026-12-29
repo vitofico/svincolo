@@ -104,6 +104,28 @@
 - The page shows rejected configurations with their reason, a stopped worker,
   outdated usage figures, and caps left by renamed or removed applications.
   Without a matching `ALIAS_CALLER` it lists the aliases and application names.
+- Errors name the field and link to its card. The confirmation of a saved cap or
+  key appears in its card. The review of a cap compares old and new values with
+  the recorded usage and says until when new calls would be refused.
+- A double click no longer reports a conflict after a successful save. Error
+  pages link back to the editor.
+- The log records old and new settings of saved aliases and caps, failures as
+  `editor_error` and rejected logins as `login_failed`.
+
+### Collector and dashboard
+
+- `collector.py issues` lists the ledger issues that keep hard caps unavailable
+  and resolves them after a reconciliation.
+- An evicted router pod whose log is gone no longer makes hard caps refuse every
+  request. The gap is shown. Warnings about missing logs start at the creation
+  of the pod and no longer affect earlier dates.
+- Price table errors name the provider, model and date or the line in the
+  collector log. Failed date ranges are logged with their cause.
+- An invalid or busy date range keeps the dashboard and the entered dates. The
+  snapshot age is shown once, in seconds, minutes, hours or days.
+- The dashboard cannot be framed by other sites, and links to external sites do
+  not send its address. The dashboard and the editor close connections that are
+  silent for 30 seconds.
 
 ### Operator migration
 

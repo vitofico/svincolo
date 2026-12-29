@@ -8,6 +8,7 @@ import json
 import os
 import re
 import ssl
+import time
 import tomllib
 from html import escape
 from datetime import datetime, timezone
@@ -16,7 +17,7 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
 
 PATH = "/svincolo/aliases/"
@@ -51,6 +52,7 @@ FAMILY_NAME = r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*"
 LATEST_FAMILY = re.compile(rf"^# svincolo-latest ({FAMILY_NAME}) ([a-z0-9.-]+)$", re.M)
 FOLLOW_FAMILY = re.compile(rf"^# svincolo-follow ({FAMILY_NAME})$", re.M)
 WRITE_LOCK = Lock()
+LOGIN_LOCK = Lock()
 
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,62}")
 PROVIDERS = {"openai": ("OpenAI", "https://api.openai.com/v1"),
@@ -91,6 +93,16 @@ document.addEventListener("DOMContentLoaded", () => {
   for (const el of document.querySelectorAll("time[data-local]")) {
     el.insertAdjacentText("afterend", " · " + new Date(el.dateTime).toLocaleString() + " local");
   }
+  // A second click must not send the form again while the first request is open.
+  for (const form of document.querySelectorAll("form")) {
+    form.addEventListener("submit", event => {
+      if (form.hasAttribute("aria-busy")) event.preventDefault();
+      form.setAttribute("aria-busy", "true");
+    });
+  }
+});
+addEventListener("pageshow", () => {
+  for (const form of document.querySelectorAll("form[aria-busy]")) form.removeAttribute("aria-busy");
 });
 """
 APPEARANCE_HASH = base64.b64encode(hashlib.sha256(EDITOR_SCRIPT.encode()).digest()).decode()
@@ -204,6 +216,9 @@ main, .route, .preview { overflow-wrap:anywhere; }
 .window { font-size:.86rem; margin:.35rem 0; }
 [role=alert] { padding:.65rem; border-inline-start:3px solid var(--error); color:var(--error); }
 button:disabled, input:disabled { opacity:.62; cursor:default; }
+form[aria-busy] button { opacity:.62; cursor:progress; }
+[aria-invalid=true] { border-color:var(--error); outline:1px solid var(--error); }
+.field-error { flex-basis:100%; margin:0; color:var(--error); }
 .preview { border-inline-start:3px solid var(--warning); }
 .sr { position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap; }
 form input, form select {min-width:0;}
@@ -213,7 +228,9 @@ form input, form select {min-width:0;}
 
 
 class Invalid(ValueError):
-    pass
+    def __init__(self, message, field=""):
+        super().__init__(message)
+        self.field = field
 
 
 def caller_name(config):
@@ -299,18 +316,18 @@ def edit(text, action, name, model, inactive=()):
         raise Invalid("This alias has per-API grants or a routing contract. Edit the configuration directly.")
     family = None
     if name in TIERS and action in ("create", "update") and not model.startswith("latest/"):
-        raise Invalid("Choose a model family for this alias.")
+        raise Invalid("Choose a model family for this alias.", "model")
     if model.startswith("latest/"):
         family = model.removeprefix("latest/")
         latest = dict(LATEST_FAMILY.findall(text))
         if family not in latest:
-            raise Invalid("No current release available for this family.")
+            raise Invalid("No current release available for this family.", "model")
         model = latest[family]
     if action == "create":
         if not NAME.fullmatch(name) or name.startswith(("gpt-", "claude-")):
-            raise Invalid("Use a short alias starting with a lowercase letter. Provider model names are reserved.")
+            raise Invalid("Use a short alias starting with a lowercase letter. Provider model names are reserved.", "name")
         if any(r["name"] == name for r in config["route"]):
-            raise Invalid("This route name is already in use.")
+            raise Invalid("This route name is already in use.", "name")
     elif action not in ("update", "delete") or not existing:
         raise Invalid("Select an existing alias.")
     if action == "delete":
@@ -326,7 +343,7 @@ def edit(text, action, name, model, inactive=()):
         text = replace_section(text, "route", name, lambda _: "")
     else:
         if model not in targets:
-            raise Invalid("Choose an available catalog model for this application.")
+            raise Invalid("Choose an available catalog model for this application.", "model")
         route = copy.deepcopy(targets[model])
         fallback = config.get("server", {}).get("chat_fallbacks", {}).get(name)
         if fallback:
@@ -334,7 +351,7 @@ def edit(text, action, name, model, inactive=()):
             providers = {u["name"]: u.get("provider", u["name"]) for u in config.get("upstream", [])}
             provider = lambda r: providers.get(r["upstream"], r["upstream"])
             if provider(route) == provider(backup) or route["locality"] != backup["locality"]:
-                raise Invalid("Choose a different provider from the fallback and keep the same locality.")
+                raise Invalid("Choose a different provider from the fallback and keep the same locality.", "model")
         route.update(name=name, upstream_model=model)
         marker = f"# svincolo-follow {family}\n" if family else ""
         def serialize():
@@ -345,7 +362,7 @@ def edit(text, action, name, model, inactive=()):
                 if field in existing:
                     route[field] = existing[field]
             if "structured_modes" in existing and existing["upstream"] != route["upstream"]:
-                raise Invalid("This alias has provider-specific modes. Select a model from the same provider.")
+                raise Invalid("This alias has provider-specific modes. Select a model from the same provider.", "model")
             config["route"][config["route"].index(existing)] = route
             def update_alias(block):
                 if existing == route and FOLLOW_FAMILY.findall(block) == ([family] if family else []):
@@ -445,7 +462,7 @@ def save_provider_key(config, revision, provider, value):
     # The field hides its content, so a space copied with the key cannot be seen.
     value = value.strip()
     if not re.fullmatch(r"[!-~]{1,1024}", value):
-        raise Invalid("Enter a single API key without spaces.")
+        raise Invalid("Enter a single API key without spaces.", "api_key")
     return kubernetes([{"op": "test", "path": "/metadata/resourceVersion", "value": revision},
                 {"op": "add", "path": "/data/" + provider + ".pending",
                  "value": base64.b64encode(value.encode("ascii")).decode("ascii")}])
@@ -455,6 +472,12 @@ def scopes(config):
     # Without callers the router accounts for every call as "anonymous".
     return {"app": sorted(c["name"] for c in config.get("caller", [])) or ["anonymous"],
             "provider": sorted({u.get("provider", u["name"]) for u in config.get("upstream", [])})}
+
+
+def card_labels(config):
+    """Cards that a saved notice or an error may point to, by element id."""
+    caps = {f"cap-{scope}-{name}": f"{scope.title()} {name}" for scope, names in scopes(config).items() for name in names}
+    return caps | {f"key-{provider}": PROVIDERS[provider][0] for provider in provider_key_files(config)}
 
 
 def application_status(text):
@@ -531,6 +554,11 @@ def route_label(config, route, family=None):
                        "Listed" if discover else "Hidden", surfaces))
 
 
+def alias_state(text, name):
+    route = next((r for r in tomllib.loads(text)["route"] if r["name"] == name), None)
+    return route and {"upstream_model": route["upstream_model"], "follows": follows(text).get(name)}
+
+
 def alias_info(text, name):
     config = tomllib.loads(text)
     route = next((r for r in config["route"] if r["name"] == name), None)
@@ -600,6 +628,9 @@ def cap_units(scope):
     return units + [("token_soft", "Soft tokens"), ("token_hard", "Hard tokens")] if scope == "app" else units
 
 
+FIELD_LABELS = {"name": "Alias name", "model": "Model", "api_key": "API key", **dict(cap_units("app"))}
+
+
 def cap_text(key, value):
     import spend
     if key.startswith("token_"):
@@ -608,11 +639,56 @@ def cap_text(key, value):
 
 
 def cap_summary(scope, rule):
+    if not rule:
+        return "caps · none"
     caps = (f"{label} {cap_text(key, rule.get(key)) or 'unlimited'}" for key, label in cap_units(scope))
-    return f'Current {escape(rule.get("period", "month"))} caps · {" · ".join(caps)}'
+    return f'{escape(rule.get("period", "month"))} caps · {" · ".join(caps)}'
 
 
-def budget_forms(config, draft=None):
+def review_budget(form, rule, warnings):
+    """Compare the saved rule with a checked form, and say when the new caps take effect at once."""
+    import spend
+    scope, name, period = form["scope"], form["name"], form["period"]
+    updated = dict(rule, period=period, soft=spend.amount(form["soft"]), hard=spend.amount(form["hard"]))
+    if scope == "app":
+        updated.update({k: spend.tokens(form[k]) for k in ("token_soft", "token_hard") if k in form})
+    if all(updated.get(key) is None for key, _ in cap_units(scope)):
+        updated = {}
+    window = spend.read("usage.json")["periods"][period]
+    used = {"hard": window[scope].get(name, 0)}
+    recorded = "$" + spend.label(used["hard"])
+    if scope == "app" and "app_tokens" in window:
+        used["token_hard"] = window["app_tokens"].get(name, 0)
+        recorded += f' and {used["token_hard"]:,} tokens'
+    effect = ""
+    if any(updated.get(key) is not None and amount >= updated[key] for key, amount in used.items()):
+        # A cap of zero stays reached in every later period.
+        always = any(updated.get(key) == 0 for key in used)
+        until = local_time(window["end"]) if window.get("end") and not always else "this cap is raised or removed"
+        effect = f'<p role="alert">New calls will be refused until {until}.</p>'
+    current = {"day": "today"}.get(period, "this " + period)
+    confirm = hidden(**{k: form[k] for k in ("action", "name", "scope", "revision", "period", "soft", "hard",
+                                             "token_soft", "token_hard") if k in form})
+    return (f'<section class="preview" tabindex="-1" autofocus><h2>Review caps for {escape(name)}</h2>'
+            f'<p><b>Before</b> · {cap_summary(scope, rule)}</p><p><b>After</b> · {cap_summary(scope, updated)}</p>'
+            f'<p>Recorded · {recorded} {current}</p><p>{escape(" ".join(warnings))}</p>{effect}<form method="post">{confirm}'
+            f'<button name="confirm" value="yes">Confirm caps</button> '
+            f'<a href="{PATH}#{quote(f"cap-{scope}-{name}")}">Cancel</a></form></section>')
+
+
+def field_problem(error, invalid, field):
+    """Attributes and a message for the one input that caused an error."""
+    if not error or invalid != field:
+        return "", ""
+    return (' aria-invalid="true" aria-describedby="field-error"',
+            f'<p id="field-error" class="field-error">{escape(error)}</p>')
+
+
+def saved_notice(notice):
+    return f'<p role="status" tabindex="-1" autofocus>{escape(notice)}</p>' if notice else ""
+
+
+def budget_forms(config, draft=None, error="", invalid="", notice="", target=""):
     if not os.environ.get("SVINCOLO_SPEND_DIR"):
         return ""
     import spend
@@ -642,15 +718,16 @@ def budget_forms(config, draft=None):
             for key, label in cap_units(scope):
                 tokens = key.startswith("token_")
                 default = cap_text(key, rule.get(key))
+                mark, problem = field_problem(matches and error, invalid, key)
                 fields.append(f'<label>{label}<input aria-label="{label} for {scope} {escape(name)}" '
                               f'inputmode="{"numeric" if tokens else "decimal"}" name="{key}" '
-                              f'placeholder="Unlimited" value="{escape(saved.get(key, default))}"></label>')
+                              f'placeholder="Unlimited" value="{escape(saved.get(key, default))}"{mark}></label>{problem}')
             if matches:
-                windows.append(f'<p>{cap_summary(scope, rule)}</p>')
-            error = ' aria-describedby="form-error"' if matches else ""
-            cards.append(f'<section class="card budget-card"><h3>{scope.title()} · {escape(name)}</h3>'
-                         + "".join(windows)
-                         + f'<form method="post"{error}>{hidden(action="budget", scope=scope, name=name, revision=version)}'
+                windows.append(f'<p>Current {cap_summary(scope, rule)}</p>')
+            card = f"cap-{scope}-{name}"
+            cards.append(f'<section id="{escape(card)}" class="card budget-card"><h3>{scope.title()} · {escape(name)}</h3>'
+                         + (saved_notice(notice) if card == target else "") + "".join(windows)
+                         + f'<form method="post">{hidden(action="budget", scope=scope, name=name, revision=version)}'
                          f'<label>Resets each<select name="period">{options}</select></label>'
                          + "".join(fields) + '<button>Save cap</button></form></section>')
     stale = [(scope, name) for scope, names in scopes(config).items()
@@ -661,7 +738,7 @@ def budget_forms(config, draft=None):
     for scope, name in stale:
         blank = {key: "" for key in ("soft", "hard", *(("token_soft", "token_hard") if scope == "app" else ()))}
         cards.append(f'<section class="card budget-card"><h3>{scope.title()} · {escape(name)}</h3>'
-                     f'<p>{cap_summary(scope, policies[scope][name])}</p><form method="post">'
+                     f'<p>Current {cap_summary(scope, policies[scope][name])}</p><form method="post">'
                      + hidden(action="budget", scope=scope, name=name, revision=version, period="month", **blank)
                      + f'<button>Remove<span class="sr"> caps of {escape(name)}</span></button></form></section>')
     recorded = ""
@@ -677,6 +754,13 @@ def budget_forms(config, draft=None):
             + recorded + "".join(cards))
 
 
+def checked(parse, value, field):
+    try:
+        return parse(value)
+    except ValueError as exc:
+        raise Invalid(str(exc), field) from exc
+
+
 def prepare_budget(form):
     import spend
     scope, name, period = form["scope"], form["name"], form["period"]
@@ -688,27 +772,49 @@ def prepare_budget(form):
         value = form[key]
         if "," in value:
             if not re.fullmatch(r"[0-9]{1,9},[0-9]{1,6}", value) or len(value.split(",")[1]) == 3:
-                raise Invalid("Ambiguous amount. Use a decimal point, for example 0.25, and no grouping.")
+                raise Invalid("Ambiguous amount. Use a decimal point, for example 0.25, and no grouping.", key)
             value = form[key] = value.replace(",", ".")
             warnings.append(f"Confirm {key} cap of USD {value}.")
-        amount = spend.amount(value)
+        amount = checked(spend.amount, value, key)
         if amount is not None and window[scope].get(name, 0) >= amount:
             warnings.append(f"Recorded {period} spend already reaches this {key} cap.")
         if scope == "app":
-            token = form.get("token_" + key, "")
-            if token and re.fullmatch("[0-9]{1,18}", token) and window.get("app_tokens", {}).get(name, 0) >= int(token):
+            token = checked(spend.tokens, form.get("token_" + key, ""), "token_" + key)
+            if token is not None and window.get("app_tokens", {}).get(name, 0) >= token:
                 warnings.append(f"Recorded {period} tokens already reach this {key} cap.")
     return warnings
 
 
-def audit(action, target, before, after, outcome):
-    event = {"event": "operator_change", "operation": action, "target": target,
-             "before": before, "after": after, "outcome": outcome,
-             "time": datetime.now(timezone.utc).isoformat()}
+def log(event, **fields):
+    print(json.dumps({"event": event, **fields, "time": datetime.now(timezone.utc).isoformat()}), flush=True)
+
+
+def audit(action, target, before, after, outcome, change=None):
+    """The change holds the old and new settings. Never pass a submitted key."""
+    fields = dict(zip(("from", "to"), change)) if change else {}
     actor = os.environ.get("ALIAS_OPERATOR_ID")
     if actor:
-        event["operator"] = actor
-    print(json.dumps(event), flush=True)
+        fields["operator"] = actor
+    log("operator_change", operation=action, target=target, before=before, after=after, outcome=outcome, **fields)
+
+
+class LoginFailures:
+    """At most one line a minute. The count covers the attempts since the previous line."""
+
+    def __init__(self):
+        self.count = 0
+        self.logged = None
+
+    def add(self, peer):
+        with LOGIN_LOCK:
+            self.count += 1
+            now = time.monotonic()
+            if self.logged is None or now - self.logged >= 60:
+                log("login_failed", peer=peer, count=self.count)
+                self.count, self.logged = 0, now
+
+
+LOGIN_FAILURES = LoginFailures()
 
 
 # Artificial Analysis Intelligence Index, max effort, 27 Dec 2026.
@@ -752,7 +858,22 @@ def tier_details(config, name, route, inactive):
             + '<small>AA Intelligence Index · max effort · USD per million input / output tokens · 27 Dec 2026</small></div>')
 
 
-def page(text, revision, notice="", states=None, *, draft=None, error="", review="", undo=None):
+def document(title, home, content):
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="favicon.ico?v=2"><title>{title} · Svincolo</title>
+<script id="appearance-script">{EDITOR_SCRIPT}</script><style>{EDITOR_CSS}</style></head>
+<body><header class="top"><div class="top-inner">
+{home}{APPEARANCE_CONTROL}</div></header>
+<main>{content}</main></body></html>"""
+
+
+def error_page(message):
+    # Shown before login too, so it links to nothing but the editor.
+    return document("Operator settings", '<span class="brand">Svincolo</span>',
+                    f'<h1>Operator settings</h1><p role="alert">{escape(message)}</p><p><a href="{PATH}">Open the editor</a></p>')
+
+
+def page(text, revision, notice="", states=None, *, draft=None, error="", invalid="", review="", undo=None, target=""):
     config = tomllib.loads(text)
     states = states or {}
     draft = draft or {}
@@ -769,11 +890,15 @@ def page(text, revision, notice="", states=None, *, draft=None, error="", review
         css = ("key-rejected" if "rejected" in status else
                "key-active" if status == "Active" else "key-pending")
         disabled = "" if verifier_enabled() else " disabled"
-        key_forms.append(f'<section class="card key-card"><h3 class="{css}">{escape(label)} API key · {escape(status)}</h3>'
-                         f'<details class="key-editor"><summary>{"Replace" if status.startswith("Active") else "Add"} {escape(label)} key</summary>'
+        editing = draft.get("action") == "provider_key" and draft.get("name") == provider
+        mark, problem = field_problem(editing and error, invalid, "api_key")
+        card = "key-" + provider
+        key_forms.append(f'<section id="{card}" class="card key-card"><h3 class="{css}">{escape(label)} API key · {escape(status)}</h3>'
+                         f'{saved_notice(notice) if card == target else ""}'
+                         f'<details class="key-editor"{" open" if editing else ""}><summary>{"Replace" if status.startswith("Active") else "Add"} {escape(label)} key</summary>'
                          f'<form method="post">{fields("provider_key", provider)}'
                          f'<label>New {escape(label)} API key<input type="password" name="api_key" '
-                         f'autocomplete="new-password" spellcheck="false" maxlength="1024" required{disabled}></label>'
+                         f'autocomplete="new-password" spellcheck="false" maxlength="1024" required{disabled}{mark}></label>{problem}'
                          f'<button{disabled}>Submit key</button></form></details></section>')
     keys_section = ('<section id="provider-keys" class="settings-section"><h2>Provider API keys</h2>'
                     f'<p class="section-description">{worker_message()} A working key stays active during verification.</p>'
@@ -781,7 +906,7 @@ def page(text, revision, notice="", states=None, *, draft=None, error="", review
     followers = follows(text)
     latest = dict(LATEST_FAMILY.findall(text))
 
-    def select(name, current=None, family_only=False):
+    def select(name, current=None, family_only=False, rejected=False):
         label = "Model family" if family_only else "Destination model"
         choices = {}
         for family, dest in sorted(latest.items()):
@@ -799,8 +924,9 @@ def page(text, revision, notice="", states=None, *, draft=None, error="", review
             selected = " selected" if value == current else ""
             options.append(f'<option value="{escape(value)}"{selected}>{escape(caption)}</option>')
         disabled = "" if choices else " disabled"
+        mark, problem = field_problem(rejected and error, invalid, "model")
         return (f'<label>{label}<span class="sr"> for {escape(name)}</span>'
-                f'<select name="model" required{disabled}>' + "".join(options) + "</select></label>"), disabled
+                f'<select name="model" required{disabled}{mark}>' + "".join(options) + f"</select></label>{problem}"), disabled
 
     shared_cards, custom_cards = [], []
     names = [name for name in ("low", "medium", "high") if name in aliases] + sorted(aliases.keys() - TIERS)
@@ -815,18 +941,17 @@ def page(text, revision, notice="", states=None, *, draft=None, error="", review
                       f'<button class="danger">Review removal of {escape(name)}</button></form></details>')
         current = "latest/" + followers[name] if name in followers else route["upstream_model"]
         editing = draft.get("action") == "update" and draft.get("name") == name
-        selector, disabled = select(name, draft.get("model", current) if editing else current, name in TIERS)
+        selector, disabled = select(name, draft.get("model", current) if editing else current, name in TIERS, editing)
         description = escape(route_label(config, route, followers.get(name)))
         unavailable = '<p class="route-alert">Current destination unavailable</p>' if (
             route["upstream"] in inactive or route["upstream_model"] not in targets) else ""
-        association = ' aria-describedby="form-error"' if editing and error else ""
-        controls = (f'<form method="post"{association}>{fields("update", name)}{selector}'
+        controls = (f'<form method="post">{fields("update", name)}{selector}'
                     f'<button{disabled}>Review destination<span class="sr"> for {escape(name)}</span></button></form>{remove}')
         if not caller:
             controls = ""
         elif protected:
             controls = '<p>Per-API grants or routing contract · edit in configuration</p>'
-        card = (f'<section class="route card alias-card"><h2>{escape(name)}</h2>'
+        card = (f'<section id="alias-{escape(name)}" class="route card alias-card"><h2>{escape(name)}</h2>'
                 f'<p class="active-model">{description}</p>{unavailable}'
                 f'{tier_details(config, name, route, inactive)}'
                 f'<p class="alias-scope">Used by {escape(", ".join(callers)) or "no app"}</p>'
@@ -834,11 +959,11 @@ def page(text, revision, notice="", states=None, *, draft=None, error="", review
         (shared_cards if name in TIERS else custom_cards).append(card)
     if caller:
         draft_create = draft if draft.get("action") == "create" else {}
-        selector, disabled = select("new alias", draft_create.get("model"))
-        association = ' aria-describedby="form-error"' if draft_create and error else ""
-        create = (f'<section class="card create-card"><h2>Create an alias for {escape(caller["name"])}</h2>'
-                  f'<form method="post"{association}>{fields("create")}'
-                  rf'<label>Alias name<input name="name" value="{escape(draft_create.get("name", ""))}" pattern="[a-z][a-z0-9_\-]{{0,62}}" required maxlength="63"></label>'
+        selector, disabled = select("new alias", draft_create.get("model"), rejected=bool(draft_create))
+        mark, problem = field_problem(draft_create and error, invalid, "name")
+        create = (f'<section id="create-alias" class="card create-card"><h2>Create an alias for {escape(caller["name"])}</h2>'
+                  f'<form method="post">{fields("create")}'
+                  rf'<label>Alias name<input name="name" value="{escape(draft_create.get("name", ""))}" pattern="[a-z][a-z0-9_\-]{{0,62}}" required maxlength="63"{mark}></label>{problem}'
                   f'{selector}<button{disabled}>Review new alias</button></form></section>')
         context = f'Editing {escape(caller["name"])}. Changes apply to every app listed in the preview.'
         if not targets:
@@ -849,9 +974,26 @@ def page(text, revision, notice="", states=None, *, draft=None, error="", review
         context = (f'Aliases are read-only. ALIAS_CALLER is "{escape(caller_name(config))}", which matches no application. '
                    f'Available apps: {escape(apps)}.')
     try:
-        budgets = budget_forms(config, draft if draft.get("action") == "budget" else None)
+        budgets = budget_forms(config, draft if draft.get("action") == "budget" else None, error, invalid, notice, target)
     except (OSError, KeyError, ValueError):
         budgets = '<p id="budgets">Budget data unavailable. Check the collector and spending directory.</p>'
+    labels = card_labels(config)
+
+    def error_link():
+        """Name the card and field of the rejected form, and link to its card."""
+        action, name = draft.get("action"), draft.get("name", "")
+        if action == "create" and caller:
+            card, label = "create-alias", "New alias"
+        elif action in ("update", "delete", "undo") and name in aliases:
+            card, label = "alias-" + name, name
+        else:
+            card = f'cap-{draft.get("scope")}-{name}' if action == "budget" else "key-" + name
+            label = labels.get(card)
+        if not label:
+            return ""
+        field = FIELD_LABELS.get(invalid)
+        return f'<a href="#{quote(card)}">{escape(label)}{" · " + field if field else ""}</a> · '
+
     links = ('<a href="#budgets">Spending caps</a>' if budgets else '') + (
         '<a href="#provider-keys">Provider API keys</a>' if keys_section else '')
     nav = f'<nav aria-label="Operator settings">{links}</nav>' if links else ''
@@ -859,22 +1001,20 @@ def page(text, revision, notice="", states=None, *, draft=None, error="", review
     if undo and undo[0] == revision:
         reverse = (f'<form method="post">{fields("undo", undo[1])}'
                    f'<button>Review undo for {escape(undo[1])}</button></form>')
-    failure = (f'<p id="form-error" tabindex="-1" autofocus role="alert">{escape(error)}</p>' if error else "")
-    feedback = f'<p role="status">{escape(notice)}</p>' if notice else ""
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="icon" href="favicon.ico?v=2"><title>Operator settings · Svincolo</title>
-<script id="appearance-script">{EDITOR_SCRIPT}</script><style>{EDITOR_CSS}</style></head>
-<body><header class="top"><div class="top-inner">
-<a class="brand" href="{escape(os.environ.get('DASHBOARD_URL', '/'), quote=True)}"><img src="favicon.ico?v=2" alt="">Svincolo dashboard</a>
-{APPEARANCE_CONTROL}</div></header>
-<main><header class="title-lockup"><h1>Model aliases</h1><span class="fork-art" aria-hidden="true"></span></header>{nav}
+    failure = f'<p id="form-error" tabindex="-1" autofocus role="alert">{error_link()}{escape(error)}</p>' if error else ""
+    feedback = f'<p role="status">{escape(notice)}</p>' if notice and target not in labels else ""
+    home = (f'<a class="brand" href="{escape(os.environ.get("DASHBOARD_URL", "/"), quote=True)}">'
+            '<img src="favicon.ico?v=2" alt="">Svincolo dashboard</a>\n')
+    return document("Operator settings", home, f"""<header class="title-lockup"><h1>Model aliases</h1><span class="fork-art" aria-hidden="true"></span></header>{nav}
 {failure}{feedback}{review}<p>{context}</p>{application_status(text)}{reverse}
 {create}<div id="aliases" class="alias-grid">{"".join(shared_cards)}{"".join(custom_cards)}</div>{keys_section}{budgets}
-<footer><a href="https://github.com/vitofico/svincolo/blob/main/CHANGELOG.md">What’s new</a></footer>
-</main></body></html>"""
+<footer><a href="https://github.com/vitofico/svincolo/blob/main/CHANGELOG.md" rel="noreferrer">What’s new</a></footer>
+""")
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 30  # A silent client must not keep its thread forever.
+
     def log_message(self, *_):
         pass
 
@@ -894,6 +1034,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def fail(self, status, message, **headers):
+        if status == 503:
+            headers["Retry-After"] = "10"
+        self.send(status, error_page(message), **headers)
+
+    def fail_with(self, exc, status, message):
+        reason = {"status": exc.code} if isinstance(exc, HTTPError) else {"error": type(exc).__name__}
+        log("editor_error", method=self.command, **reason)
+        self.fail(status, message)
+
     def authorized(self):
         if urlsplit(self.path).path != PATH:
             self.send(404)
@@ -904,7 +1054,9 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             raw = b""
         if scheme.lower() != "basic" or not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), DIGEST.read_text().strip()):
-            self.send(401, "Operator login required.", **{"WWW-Authenticate": 'Basic realm="Svincolo operator"'})
+            if encoded:
+                LOGIN_FAILURES.add(self.client_address[0])
+            self.fail(401, "Operator login required.", **{"WWW-Authenticate": 'Basic realm="Svincolo operator"'})
             return False
         return True
 
@@ -921,12 +1073,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             rev, text, states = kubernetes(availability=True)
-            query = urlsplit(self.path).query
-            notice = {"saved": "Spending cap saved.", "alias-saved": "Alias settings saved. Check application status below.",
-                      "key-submitted": "Candidate submitted. Check the provider status for the verification result."}.get(query, "")
-            self.send(200, page(text, rev, notice, states, undo=self.undo))
-        except (OSError, ValueError, KeyError):
-            self.send(503, "Router configuration unavailable.")
+            query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            notices = {"saved": "Spending cap saved.", "alias-saved": "Alias settings saved. Check application status below.",
+                       "key-submitted": "Candidate submitted. Check the provider status for the verification result."}
+            key = next((key for key in notices if key in query), None)
+            body = page(text, rev, notices.get(key, ""), states, undo=self.undo, target=query[key][0] if key else "")
+        except (OSError, ValueError, KeyError) as exc:
+            self.fail_with(exc, 503, "Router configuration unavailable.")
+            return
+        self.send(200, body)
 
     undo = None
 
@@ -935,27 +1090,34 @@ class Handler(BaseHTTPRequestHandler):
             return
         origin = self.headers.get("Origin")
         if origin is not None and origin not in ORIGINS:
-            self.send(403, "The address of this page is not in ALIAS_ORIGIN. Add it to the editor settings to save changes.")
+            log("editor_error", method=self.command, error="unknown_origin", origin=origin[:200])
+            self.fail(403, "The address of this page is not in ALIAS_ORIGIN. Add it to the editor settings to save changes.")
             return
         if origin is None or self.headers.get_content_type() != "application/x-www-form-urlencoded":
-            self.send(403, "Open the editor to submit this change.")
+            log("editor_error", method=self.command, error="unexpected_form")
+            self.fail(403, "Open the editor to submit this change.")
             return
         try:
             size = int(self.headers.get("Content-Length", "0"))
             if not 0 < size <= 4096:
                 raise Invalid("Invalid form size.")
-            values = parse_qs(self.rfile.read(size).decode(), strict_parsing=True, keep_blank_values=True, max_num_fields=11)
+            try:
+                body = self.rfile.read(size)
+            except TimeoutError as exc:
+                self.fail_with(exc, 408, "The form did not arrive in time. Open the editor and try again.")
+                return
+            values = parse_qs(body.decode(), strict_parsing=True, keep_blank_values=True, max_num_fields=11)
             if any(len(v) != 1 for v in values.values()):
                 raise Invalid("Duplicate form field.")
             form = {k: v[0] for k, v in values.items()}
             with WRITE_LOCK:
                 self.submit(form)
-        except (ValueError, KeyError):
-            self.send(400, "Invalid form. Open the editor and try again.")
+        except (ValueError, KeyError) as exc:
+            self.fail_with(exc, 400, "Invalid form. Open the editor and try again.")
         except HTTPError as exc:
-            self.send(409 if exc.code in (409, 422) else 503, "Save failed. Reload the editor and try again.")
-        except OSError:
-            self.send(503, "Router configuration unavailable.")
+            self.fail_with(exc, 409 if exc.code in (409, 422) else 503, "Save failed. Open the editor and try again.")
+        except OSError as exc:
+            self.fail_with(exc, 503, "Router configuration unavailable.")
 
     def submit(self, form):
         action, name = form["action"], form["name"]
@@ -967,10 +1129,10 @@ class Handler(BaseHTTPRequestHandler):
         target = name if name in known else None
         before = rev
 
-        def invalid(message, status=400):
-            safe = {} if action == "provider_key" else form
+        def invalid(message, status=400, field=""):
+            safe = {k: v for k, v in form.items() if k != "api_key"}
             audit(action, target, before, None, "conflict" if status == 409 else "rejected")
-            self.send(status, page(text, rev, states=states, draft=safe, error=message))
+            self.send(status, page(text, rev, states=states, draft=safe, error=message, invalid=field))
 
         try:
             if action == "budget":
@@ -988,17 +1150,15 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 warnings = prepare_budget(form)
                 if warnings and form.get("confirm") != "yes":
-                    confirm = hidden(**{k: form[k] for k in ("action", "name", "scope", "revision", "period", "soft", "hard",
-                                                             "token_soft", "token_hard") if k in form})
-                    review = (f'<section class="preview" tabindex="-1" autofocus><h2>Review caps for {escape(name)}</h2>'
-                              f'<p>{escape(" ".join(warnings))}</p><form method="post">{confirm}'
-                              f'<button name="confirm" value="yes">Confirm caps</button> <a href="{PATH}#budgets">Cancel</a></form></section>')
+                    review = review_budget(form, policies[scope].get(name, {}), warnings)
                     self.send(200, page(text, rev, states=states, review=review))
                     return
                 options = {k: form[k] for k in ("token_soft", "token_hard") if scope == "app" and k in form}
                 spend.save(before, scope, name, form["period"], form["soft"], form["hard"], **options)
-                audit(action, target, before, spend.revision(spend.read("limits.json")), "saved")
-                self.send(303, Location=PATH + "?saved#budgets")
+                saved = spend.read("limits.json")
+                audit(action, target, before, spend.revision(saved), "saved",
+                      (policies[scope].get(name), saved[scope].get(name)))
+                self.send(303, Location=PATH + "?saved=" + quote(f"cap-{scope}-{name}"))
                 return
             if form["revision"] != rev:
                 invalid("The catalog changed. Compare the displayed destination with the draft and review again.", 409)
@@ -1009,7 +1169,7 @@ class Handler(BaseHTTPRequestHandler):
                 target = name if name in PROVIDERS else None
                 after = save_provider_key(config, rev, name, form["api_key"])
                 audit(action, target, before, after, "staged")
-                self.send(303, Location=PATH + "?key-submitted#provider-keys")
+                self.send(303, Location=PATH + "?key-submitted=key-" + name)
                 return
             if action == "undo":
                 updated = rollback(text, rev, name, self.undo)
@@ -1027,7 +1187,7 @@ class Handler(BaseHTTPRequestHandler):
                                   {"op": "replace", "path": "/data/svincolo.toml",
                                    "value": base64.b64encode(updated.encode()).decode()}])
             type(self).undo = None if action == "undo" else rollback_record(text, new_rev, name)
-            audit(action, target, before, new_rev, "saved")
+            audit(action, target, before, new_rev, "saved", (alias_state(text, name), alias_state(updated, name)))
             self.send(303, Location=PATH + "?alias-saved")
         except HTTPError as exc:
             if exc.code in (409, 422):
@@ -1037,7 +1197,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise
         except ValueError as exc:
             if isinstance(exc, Invalid) or (action == "budget" and type(exc) is ValueError):
-                invalid(str(exc), 409 if "Another operator" in str(exc) else 400)
+                invalid(str(exc), 409 if "Another operator" in str(exc) else 400, getattr(exc, "field", ""))
             else:
                 invalid("Unable to apply this edit safely. Review the current configuration.")
 

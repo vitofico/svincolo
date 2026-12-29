@@ -41,9 +41,16 @@ SURFACE_LABELS = {
 IMAGE_FIELDS = ("image_input_tokens", "image_output_tokens")
 
 
+class PriceError(ValueError):
+    """Names the wrong entry of the price table. It only repeats the operator's own labels."""
+
+
 def read_prices(path):
     with open(path, encoding="utf-8") as stream:
-        table = json.load(stream, parse_float=Decimal)
+        try:
+            table = json.load(stream, parse_float=Decimal)
+        except json.JSONDecodeError as error:
+            raise PriceError(f"price table is not valid JSON at line {error.lineno}") from error
     prices = {}
     for provider, models in object_items(table):
         for model, history in object_items(models):
@@ -55,7 +62,7 @@ def read_prices(path):
                         raise ValueError
                     price = parse_price(rates)
                 except (InvalidOperation, TypeError, ValueError) as error:
-                    raise ValueError(f"invalid rates for {provider}/{model} on {effective}") from error
+                    raise PriceError(f"invalid rates for {provider}/{model} on {effective}") from error
                 entries.append((day, price))
             entries.sort()
             prices[provider, model] = (
@@ -67,7 +74,7 @@ def read_prices(path):
 
 def object_items(value):
     if not isinstance(value, dict):
-        raise ValueError("expected an object in the price table")
+        raise PriceError("expected an object in the price table")
     return value.items()
 
 
@@ -685,11 +692,13 @@ document.addEventListener("DOMContentLoaded", () => {
   for (const el of document.querySelectorAll("time[data-local]")) {
     el.insertAdjacentText("afterend", " · " + new Date(el.dateTime).toLocaleString() + " local");
   }
+  const ago = s => s < 60 ? s + " s ago" : s < 3600 ? Math.floor(s / 60) + " min ago" :
+    s < 86400 ? Math.floor(s / 3600) + " h ago" : Math.floor(s / 86400) + " d ago";
   const clock = document.querySelector("[data-snapshot]");
   if (clock) {
     const update = () => {
       const age = Math.max(0, Math.floor(Date.now()/1000 - Number(clock.dataset.snapshot)));
-      clock.textContent = age + " s ago";
+      clock.textContent = ago(age);
       if (age > 90) {
         clock.closest("p").classList.add("stale");
         clock.nextElementSibling.hidden = false;
@@ -737,6 +746,14 @@ document.addEventListener("DOMContentLoaded", () => {
 """
 
 
+def ago(seconds):
+    """Keep in sync with the live counter in REPORT_SCRIPT."""
+    for unit, size in (("d", 86400), ("h", 3600), ("min", 60)):
+        if seconds >= size:
+            return f"{seconds // size} {unit} ago"
+    return f"{max(0, seconds)} s ago"
+
+
 def render_live(page, start, end, status_message, stale, alerts, editor, refreshed_at=None):
     """Fill named live slots. An existing snapshot from before slots can still be served."""
     status = ""
@@ -744,14 +761,15 @@ def render_live(page, start, end, status_message, stale, alerts, editor, refresh
         age = ""
         if refreshed_at is not None:
             stamp = refreshed_at.astimezone(timezone.utc)
+            elapsed = int((datetime.now(timezone.utc) - stamp).total_seconds())
             age = (f' <time data-local datetime="{stamp.isoformat()}" '
-                   f'data-snapshot="{int(stamp.timestamp())}"></time>'
+                   f'data-snapshot="{int(stamp.timestamp())}">{ago(elapsed)}</time>'
                    '<strong role="status" hidden> Stale snapshot. Refresh to check collection.</strong>')
         style = "period stale" if stale else "period"
         status = f'<p class="{style}">{escape(status_message)}{age} <a href="">Refresh</a></p>'
     notices = "".join(f'<aside>{escape(alert)}</aside>' for alert in alerts)
-    selector = (f'<form class="report-dates" method="get"><label>From <input type="date" name="start" value="{start}" required></label> '
-                f'<label>Through <input type="date" name="end" value="{end}" required></label> '
+    selector = (f'<form class="report-dates" method="get"><label>From <input type="date" name="start" value="{escape(str(start))}" required></label> '
+                f'<label>Through <input type="date" name="end" value="{escape(str(end))}" required></label> '
                 '<button>Show period</button></form>') if start and end else ""
     link = f'<a href="{escape(editor, quote=True)}">Aliases &amp; caps</a>' if editor else ""
     if "<!--live-status-->" in page:
@@ -945,7 +963,7 @@ def write_html(month, groups, malformed, *, period_label=None):
 Local provider fees exclude hosting. Tool and storage fees are separate.""")
     if malformed:
         print(f" Skipped {malformed:,} non-JSON log lines.")
-    print('<p><a href="https://github.com/vitofico/svincolo/blob/main/CHANGELOG.md">What’s new</a></p>'
+    print('<p><a href="https://github.com/vitofico/svincolo/blob/main/CHANGELOG.md" rel="noreferrer">What’s new</a></p>'
           '</footer></main></body></html>')
 
 

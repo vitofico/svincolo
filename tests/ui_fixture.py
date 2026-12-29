@@ -30,7 +30,8 @@ def main(directory):
         "aliases": editor.page(config, "1"),
         "error": editor.page(config, "1", draft={"action":"budget", "scope":"app", "name":"spunto",
                                                    "soft":"0,250", "period":"week"},
-                             error="Ambiguous amount. Use a decimal point."),
+                             error="Ambiguous amount. Use a decimal point.", invalid="soft"),
+        "saved": editor.page(config, "1", "Spending cap saved.", target="cap-app-spunto"),
     }
     test = report["CostReportTest"]()
     test.setUp()

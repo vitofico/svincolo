@@ -269,3 +269,17 @@ within an active period, the expected states are as follows.
   has a recent ledger. Exact duplicate IDs are harmless. Conflicting
   measurements require reconciliation against retained logs. Historical
   gap notices can survive recovery of current collection.
+
+An invalid, conflicting or skipped record stops the ledger from being
+published until its day, week and month have ended. List the open issues
+with their dates, reconcile them against the retained logs, then resolve
+each one by its digest.
+
+```sh
+python3 deploy/cost-ui/collector.py issues --data-dir data
+python3 deploy/cost-ui/collector.py issues --data-dir data --resolve DIGEST
+```
+
+Resolving accepts the recorded totals as they are and does not add missing
+spending. Hard caps then rely on these totals from the next poll. In the
+collector container use `/app/collector.py` and `/data`.

@@ -43,6 +43,13 @@ only the alias, its family marker and the selected app's explicit grant.
 Use a single editor replica if undo is required. Saved changes become
 effective only when the router accepts a reload.
 
+The log holds one JSON line per change, failure or series of rejected
+logins. `operator_change` records the settings before and after a saved alias
+or cap in `from` and `to`. `editor_error` gives the HTTP status or error type.
+`login_failed` appears at most once a minute with a count and the address
+of the last client, which behind a proxy is the proxy. Submitted keys and
+credentials are never logged.
+
 The manual **Dashboard browser checks** workflow generates synthetic
 offline pages. To run locally with Playwright and its Chromium installed,
 run `node tests/ui-browser.cjs` from the repository root.
