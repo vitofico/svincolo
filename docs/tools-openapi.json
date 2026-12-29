@@ -68,13 +68,19 @@
     "/v1/chat/completions": {
       "post": {
         "operationId": "chatCompletions",
-        "responses": {"200": {"$ref": "#/components/responses/Upstream"}, "default": {"$ref": "#/components/responses/Error"}},
+        "responses": {
+          "200": {"$ref": "#/components/responses/Upstream"},
+          "202": {"$ref": "#/components/responses/PendingJob"},
+          "default": {"$ref": "#/components/responses/Error"}
+        },
         "parameters": [
           {"$ref": "#/components/parameters/require-locality"},
           {"$ref": "#/components/parameters/expect-route-revision"},
           {"$ref": "#/components/parameters/max-wait-ms"},
           {"$ref": "#/components/parameters/timeout-ms"},
           {"$ref": "#/components/parameters/priority"},
+          {"$ref": "#/components/parameters/prefer"},
+          {"$ref": "#/components/parameters/idempotency-key"},
           {"$ref": "#/components/parameters/no-retry"}
         ],
         "requestBody": {"$ref": "#/components/requestBodies/json"},
@@ -87,13 +93,19 @@
     "/v1/responses": {
       "post": {
         "operationId": "responses",
-        "responses": {"200": {"$ref": "#/components/responses/Upstream"}, "default": {"$ref": "#/components/responses/Error"}},
+        "responses": {
+          "200": {"$ref": "#/components/responses/Upstream"},
+          "202": {"$ref": "#/components/responses/PendingJob"},
+          "default": {"$ref": "#/components/responses/Error"}
+        },
         "parameters": [
           {"$ref": "#/components/parameters/require-locality"},
           {"$ref": "#/components/parameters/expect-route-revision"},
           {"$ref": "#/components/parameters/max-wait-ms"},
           {"$ref": "#/components/parameters/timeout-ms"},
-          {"$ref": "#/components/parameters/priority"}
+          {"$ref": "#/components/parameters/priority"},
+          {"$ref": "#/components/parameters/prefer"},
+          {"$ref": "#/components/parameters/idempotency-key"}
         ],
         "requestBody": {"$ref": "#/components/requestBodies/json"},
         "externalDocs": {
@@ -105,13 +117,19 @@
     "/v1/images/generations": {
       "post": {
         "operationId": "generateImages",
-        "responses": {"200": {"$ref": "#/components/responses/Upstream"}, "default": {"$ref": "#/components/responses/Error"}},
+        "responses": {
+          "200": {"$ref": "#/components/responses/Upstream"},
+          "202": {"$ref": "#/components/responses/PendingJob"},
+          "default": {"$ref": "#/components/responses/Error"}
+        },
         "parameters": [
           {"$ref": "#/components/parameters/require-locality"},
           {"$ref": "#/components/parameters/expect-route-revision"},
           {"$ref": "#/components/parameters/max-wait-ms"},
           {"$ref": "#/components/parameters/timeout-ms"},
-          {"$ref": "#/components/parameters/priority"}
+          {"$ref": "#/components/parameters/priority"},
+          {"$ref": "#/components/parameters/prefer"},
+          {"$ref": "#/components/parameters/idempotency-key"}
         ],
         "requestBody": {"$ref": "#/components/requestBodies/json"},
         "externalDocs": {
@@ -123,13 +141,19 @@
     "/v1/audio/transcriptions": {
       "post": {
         "operationId": "transcribeAudio",
-        "responses": {"200": {"$ref": "#/components/responses/Upstream"}, "default": {"$ref": "#/components/responses/Error"}},
+        "responses": {
+          "200": {"$ref": "#/components/responses/Upstream"},
+          "202": {"$ref": "#/components/responses/PendingJob"},
+          "default": {"$ref": "#/components/responses/Error"}
+        },
         "parameters": [
           {"$ref": "#/components/parameters/require-locality"},
           {"$ref": "#/components/parameters/expect-route-revision"},
           {"$ref": "#/components/parameters/max-wait-ms"},
           {"$ref": "#/components/parameters/timeout-ms"},
-          {"$ref": "#/components/parameters/priority"}
+          {"$ref": "#/components/parameters/priority"},
+          {"$ref": "#/components/parameters/prefer"},
+          {"$ref": "#/components/parameters/idempotency-key"}
         ],
         "requestBody": {"$ref": "#/components/requestBodies/multipart"},
         "externalDocs": {
@@ -141,13 +165,19 @@
     "/v1/embeddings": {
       "post": {
         "operationId": "embeddings",
-        "responses": {"200": {"$ref": "#/components/responses/Upstream"}, "default": {"$ref": "#/components/responses/Error"}},
+        "responses": {
+          "200": {"$ref": "#/components/responses/Upstream"},
+          "202": {"$ref": "#/components/responses/PendingJob"},
+          "default": {"$ref": "#/components/responses/Error"}
+        },
         "parameters": [
           {"$ref": "#/components/parameters/require-locality"},
           {"$ref": "#/components/parameters/expect-route-revision"},
           {"$ref": "#/components/parameters/max-wait-ms"},
           {"$ref": "#/components/parameters/timeout-ms"},
-          {"$ref": "#/components/parameters/priority"}
+          {"$ref": "#/components/parameters/priority"},
+          {"$ref": "#/components/parameters/prefer"},
+          {"$ref": "#/components/parameters/idempotency-key"}
         ],
         "requestBody": {"$ref": "#/components/requestBodies/json"},
         "externalDocs": {
@@ -159,13 +189,19 @@
     "/v1/messages": {
       "post": {
         "operationId": "messages",
-        "responses": {"200": {"$ref": "#/components/responses/Upstream"}, "default": {"$ref": "#/components/responses/Error"}},
+        "responses": {
+          "200": {"$ref": "#/components/responses/Upstream"},
+          "202": {"$ref": "#/components/responses/PendingJob"},
+          "default": {"$ref": "#/components/responses/Error"}
+        },
         "parameters": [
           {"$ref": "#/components/parameters/require-locality"},
           {"$ref": "#/components/parameters/expect-route-revision"},
           {"$ref": "#/components/parameters/max-wait-ms"},
           {"$ref": "#/components/parameters/timeout-ms"},
           {"$ref": "#/components/parameters/priority"},
+          {"$ref": "#/components/parameters/prefer"},
+          {"$ref": "#/components/parameters/idempotency-key"},
           {"$ref": "#/components/parameters/version"}
         ],
         "requestBody": {"$ref": "#/components/requestBodies/json"},
@@ -178,13 +214,19 @@
     "/anthropic/v1/messages": {
       "post": {
         "operationId": "anthropicMessages",
-        "responses": {"200": {"$ref": "#/components/responses/Upstream"}, "default": {"$ref": "#/components/responses/Error"}},
+        "responses": {
+          "200": {"$ref": "#/components/responses/Upstream"},
+          "202": {"$ref": "#/components/responses/PendingJob"},
+          "default": {"$ref": "#/components/responses/Error"}
+        },
         "parameters": [
           {"$ref": "#/components/parameters/require-locality"},
           {"$ref": "#/components/parameters/expect-route-revision"},
           {"$ref": "#/components/parameters/max-wait-ms"},
           {"$ref": "#/components/parameters/timeout-ms"},
           {"$ref": "#/components/parameters/priority"},
+          {"$ref": "#/components/parameters/prefer"},
+          {"$ref": "#/components/parameters/idempotency-key"},
           {"$ref": "#/components/parameters/version"}
         ],
         "requestBody": {"$ref": "#/components/requestBodies/json"},
@@ -192,6 +234,32 @@
           "description": "Provider request and response syntax",
           "url": "https://platform.claude.com/docs/en/api/messages/create"
         }
+      }
+    },
+    "/v1/jobs/{id}": {
+      "get": {
+        "operationId": "getJob",
+        "description": "State of a stored job. Requires SVINCOLO_DATABASE_URL and the credentials of the caller that submitted it.",
+        "security": [{"bearer": []}, {"callerKey": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/FinishedJob"},
+          "202": {"$ref": "#/components/responses/PendingJob"},
+          "default": {"$ref": "#/components/responses/GatewayError"}
+        },
+        "parameters": [{"$ref": "#/components/parameters/job-id"}]
+      }
+    },
+    "/v1/jobs/{id}/result": {
+      "get": {
+        "operationId": "getJobResult",
+        "description": "The original response with its status, headers and body. Requires SVINCOLO_DATABASE_URL and the credentials of the caller that submitted the job. Returns 409 when the outcome at the provider is unknown and 429 when the job expired in the queue.",
+        "security": [{"bearer": []}, {"callerKey": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/Upstream"},
+          "202": {"$ref": "#/components/responses/PendingJob"},
+          "default": {"$ref": "#/components/responses/Error"}
+        },
+        "parameters": [{"$ref": "#/components/parameters/job-id"}]
       }
     }
   },
@@ -217,6 +285,17 @@
               "param": {"type": ["string", "null"]}
             }
           }
+        }
+      },
+      "Job": {
+        "type": "object",
+        "required": ["id", "state", "status", "attempts", "result"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "state": {"type": "string", "enum": ["queued", "running", "completed", "failed", "expired", "uncertain"]},
+          "status": {"type": ["integer", "null"], "description": "HTTP status of the recorded response."},
+          "attempts": {"type": "integer", "minimum": 0},
+          "result": {"type": "string", "description": "Path of the result."}
         }
       },
       "ProviderRequest": {
@@ -303,6 +382,8 @@
       "x-svincolo-structured-mode": {"schema": {"type": "string"}},
       "x-svincolo-dropped-params": {"schema": {"type": "string"}},
       "x-svincolo-revision": {"schema": {"type": "string", "pattern": "^[a-f0-9]{64}$"}},
+      "x-svincolo-job-id": {"schema": {"type": "string", "format": "uuid"}},
+      "Location": {"description": "Path of the job.", "schema": {"type": "string"}},
       "Retry-After": {"schema": {"type": "string"}},
       "Allow": {"schema": {"type": "string"}}
     },
@@ -319,6 +400,21 @@
         "required": false,
         "schema": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
       },
+      "prefer": {
+        "name": "Prefer",
+        "in": "header",
+        "required": false,
+        "description": "respond-async stores the request as a job and returns 202 while it is pending. Requires SVINCOLO_DATABASE_URL on the gateway, otherwise the answer is 503.",
+        "schema": {"type": "string", "examples": ["respond-async"]}
+      },
+      "idempotency-key": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": false,
+        "description": "Repeating the same request with this key joins the stored job. A different request with it returns 409. Up to 256 bytes per key, separate for each caller. Without SVINCOLO_DATABASE_URL it has no effect.",
+        "schema": {"type": "string", "minLength": 1, "maxLength": 256}
+      },
+      "job-id": {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
       "no-retry": {"name": "x-svincolo-no-retry", "in": "header", "required": false, "schema": {"type": "boolean"}},
       "max-wait-ms": {
         "name": "x-svincolo-max-wait-ms",
@@ -421,6 +517,23 @@
           "Allow": {"$ref": "#/components/headers/Allow"}
         },
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GatewayError"}}}
+      },
+      "PendingJob": {
+        "description": "The job is queued or running. Fetch its Location again after Retry-After seconds.",
+        "headers": {
+          "x-svincolo-job-id": {"$ref": "#/components/headers/x-svincolo-job-id"},
+          "Location": {"$ref": "#/components/headers/Location"},
+          "Retry-After": {"$ref": "#/components/headers/Retry-After"}
+        },
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}
+      },
+      "FinishedJob": {
+        "description": "The job ended. Its recorded response is at the result path.",
+        "headers": {
+          "x-svincolo-job-id": {"$ref": "#/components/headers/x-svincolo-job-id"},
+          "Location": {"$ref": "#/components/headers/Location"}
+        },
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}
       },
       "Model": {
         "description": "Visible model matching the exact ID.",

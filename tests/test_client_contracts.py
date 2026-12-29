@@ -297,7 +297,9 @@ class ClientContracts(unittest.TestCase):
         paths = {path: "post" for path in requests}
         paths.update(dict.fromkeys(["/v1/models", "/anthropic/v1/models", "/v1/models/{id}",
                                     "/anthropic/v1/models/{id}", "/healthz", "/readyz"], "get"))
-        self.assertEqual({k: list(v) for k, v in SPEC["paths"].items()}, {k: [v] for k, v in paths.items()})
+        # Jobs need a database. test_durable.py checks their responses.
+        jobs = {"/v1/jobs/{id}": "get", "/v1/jobs/{id}/result": "get"}
+        self.assertEqual({k: list(v) for k, v in SPEC["paths"].items()}, {k: [v] for k, v in {**paths, **jobs}.items()})
         for path, method in paths.items():
             endpoint = path.replace("{id}", "dual")
             if method == "get":

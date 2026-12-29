@@ -269,5 +269,5 @@ class AccountingTest(unittest.TestCase):
                        token_soft="100", token_hard="1000")
         alerts = list(spend.alerts(spend.read("limits.json"), state))
         self.assertEqual(len(alerts), 2)
-        self.assertIn("hard token cap", alerts[0])
-        self.assertIn("unknown usage", alerts[1])
+        self.assertIn("hard token cap", alerts[0][0])
+        self.assertIn("unknown usage", alerts[1][0])

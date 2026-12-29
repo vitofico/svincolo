@@ -5,7 +5,7 @@ import json
 import os
 import re
 import tempfile
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 DIR = Path(os.environ.get("SVINCOLO_SPEND_DIR", "/data/spend"))
@@ -104,24 +104,36 @@ def label(value):
     return f"{value // UNIT}.{value % UNIT:06d}".rstrip("0").rstrip(".")
 
 
+def refusal(limit, window):
+    if limit == 0:
+        # A cap of zero stays reached in every later period.
+        return " New calls are refused until this cap is raised or removed."
+    if not window.get("end"):
+        return " New calls are refused."
+    return f" New calls are refused until {datetime.fromtimestamp(window['end'], timezone.utc):%Y-%m-%d %H:%M} UTC."
+
+
 def alerts(policies, state):
+    """Pairs of a text and whether the router refuses calls because of it."""
     for scope in SCOPES:
         for name, cap in sorted(policies[scope].items()):
-            used = state["periods"][cap["period"]][scope].get(name, 0)
+            window = state["periods"][cap["period"]]
+            used = window[scope].get(name, 0)
             for kind in ("hard", "soft"):
                 if cap.get(kind) is not None and used >= cap[kind]:
-                    yield f"{scope.title()} {name} reached its {cap['period']} {kind} cap of ${label(cap[kind])}."
+                    text = f"{scope.title()} {name} reached its {cap['period']} {kind} cap of ${label(cap[kind])}."
+                    yield (text + refusal(cap[kind], window), True) if kind == "hard" else (text, False)
                     break
             if scope == "app":
-                window = state["periods"][cap["period"]]
                 if cap.get("token_hard") is None and cap.get("token_soft") is None:
                     continue
                 count = window.get("app_tokens", {}).get(name, 0)
                 for kind in ("hard", "soft"):
                     limit = cap.get("token_" + kind)
                     if limit is not None and count >= limit:
-                        yield f"App {name} reached its {cap['period']} {kind} token cap of {limit:,}."
+                        text = f"App {name} reached its {cap['period']} {kind} token cap of {limit:,}."
+                        yield (text + refusal(limit, window), True) if kind == "hard" else (text, False)
                         break
                 unknown = window.get("app_unknown", {}).get(name, 0)
                 if unknown:
-                    yield f"App {name} has {unknown:,} attempts with unknown usage this {cap['period']}."
+                    yield f"App {name} has {unknown:,} attempts with unknown usage this {cap['period']}.", False

@@ -139,7 +139,9 @@ header on every serving instance before relying on the precondition.
 Enable `surfaces = { transcriptions = "raw" }` on an OpenAI-compatible route.
 Clients send a multipart form with one `model` field and one nonempty
 `file` part with a filename. The router validates the complete upload before
-forwarding, accepts either part order, and preserves the audio bytes. Set
+forwarding, accepts either part order, and preserves the audio bytes. Parts
+may carry a matching `Content-Length` and a `Content-Transfer-Encoding` of
+`binary`, `8bit` or `7bit`. Set
 `max_body_bytes = 33554432` under `[server]` if your uploads need more than
 the default 16 MiB. The limit includes multipart framing.
 
@@ -198,8 +200,10 @@ upstream and can also expose `messages = "raw"` for native callers.
 Anthropic and OpenAI default to `structured_modes = ["native", "prompt"]`.
 For eligible OpenAI schemas, the router makes optional properties required
 and nullable upstream. It removes nulls introduced by the rewrite before
-checking the original schema. Schemas outside the supported native subset,
-such as OpenAI schemas with free-form maps or references, use prompt mode.
+checking the original schema. Numeric limits, `minItems`, `maxItems` and the
+string formats OpenAI documents stay native. Schemas outside the supported
+native subset, such as OpenAI schemas with free-form maps, references or
+`pattern`, use prompt mode.
 [OpenAI Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=chat)
 
 Ollama defaults to prompt mode. For a local server that supports structured
@@ -215,8 +219,9 @@ limit, and each managed call reserves 4 MiB of additional working capacity.
 Set `validation_retries = 1` to permit one repair after an invalid answer.
 The default is zero. Send `x-svincolo-no-retry: true` to prevent both repair
 and provider format fallback for a request. Response headers show the
-chosen structured mode, attempt count and dropped fields such as
-`temperature`. The destination event on stdout contains routing metadata
+chosen structured mode, attempt count and dropped fields. Anthropic routes
+drop `temperature`, `top_p`, `user`, `seed`, `frequency_penalty` and
+`presence_penalty`. An optional parameter set to null counts as omitted. The destination event on stdout contains routing metadata
 and the HTTP status at response head. It omits content and credentials.
 
 ## Transport limits
@@ -238,8 +243,8 @@ uploads.
 
 Set `requests_per_minute` to a positive integer on a caller or upstream to
 add a token bucket. Its burst capacity is one minute's allowance. A caller
-uses one token per dispatched request. An upstream uses one per dispatch
-attempt, including managed repairs. A refusal before dispatch leaves both
+uses one token per dispatched request, also when a durable job is retried. An
+upstream uses one per dispatch attempt, including managed repairs. A refusal before dispatch leaves both
 buckets intact and returns 429 with the time to the next token in
 `Retry-After`. If an upstream rate limit stops a managed retry, the
 response still reports the attempts already sent. Balances carry over

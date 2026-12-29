@@ -7,6 +7,8 @@ use serde_json::value::RawValue;
 pub struct Model {
     pub name: String,
     pub span: Range<usize>,
+    /// Digits of the multipart Content-Length that counts the name's bytes.
+    pub length: Option<Range<usize>>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -93,6 +95,7 @@ pub fn read_model(body: &[u8]) -> Result<Model, ModelError> {
     Ok(Model {
         name,
         span: start..end,
+        length: None,
     })
 }
 

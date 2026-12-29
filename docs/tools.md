@@ -43,7 +43,7 @@ Without a binary the socket tests are skipped. The reload scenario needs Unix si
 
 ## Gateway contract
 
-The [OpenAPI 3.1 document](tools-openapi.json) describes Svincolo's paths, request headers, model discovery, multipart upload, response metadata and local errors. Provider-specific properties and stream formats remain open. The example uses explicit caller grants. Discovery can omit a callable route, as shown by Quinio's `legacy` alias.
+The [OpenAPI 3.1 document](tools-openapi.json) describes Svincolo's paths, request headers, model discovery, multipart upload, [asynchronous jobs](durable-jobs.md#submit-and-retrieve), response metadata and local errors. Provider-specific properties and stream formats remain open. The example uses explicit caller grants. Discovery can omit a callable route, as shown by Quinio's `legacy` alias.
 
 Fetch a page using `?limit=128`. If `svincolo.partial` is true, percent-encode `svincolo.next_after_id` as `after_id` on the next request. Start again if the catalog revision changes or the cursor becomes invalid. Use `before_id` alone to walk backwards. Both model lists support a direct lookup by appending the encoded route ID. Native Messages discovery also returns `has_more`. Older Spunto clients may reject a paged result. Keep visible Messages routes within one page for those clients until their inventory adapter follows cursors.
 

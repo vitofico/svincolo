@@ -1,6 +1,7 @@
 //! Provider answer decoding. Client-facing legacy defaults remain distinct
 //! from the strict billing parser used by managed and raw requests.
 use super::{Failure, ManagedDialect, Tokens, protocol};
+use crate::native_usage::or_default;
 use axum::{
     body::Body,
     http::{HeaderMap, HeaderValue, header},
@@ -29,6 +30,7 @@ struct NativeAnswer {
     model: String,
     content: Vec<NativeBlock>,
     stop_reason: String,
+    #[serde(default, deserialize_with = "or_default")]
     usage: Tokens,
 }
 
@@ -63,13 +65,16 @@ struct ChatMessage {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct LegacyChatUsage {
+    #[serde(deserialize_with = "or_default")]
     prompt_tokens: u64,
+    #[serde(deserialize_with = "or_default")]
     completion_tokens: u64,
     prompt_tokens_details: Option<CachedTokens>,
 }
 
 #[derive(Deserialize)]
 struct CachedTokens {
+    #[serde(default, deserialize_with = "or_default")]
     cached_tokens: u64,
 }
 

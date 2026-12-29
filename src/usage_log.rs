@@ -163,6 +163,7 @@ pub struct NativeUsageEvent {
     surface: Surface,
     pub attempts: u8,
     observer: Option<(NativeUsage, Reservation)>,
+    observation_limit: usize,
     remaining: Option<u64>,
     usage: Option<Units>,
     uploaded_ms: Option<u64>,
@@ -179,6 +180,7 @@ impl NativeUsageEvent {
             surface,
             attempts: 0,
             observer: None,
+            observation_limit: 0,
             remaining: None,
             usage: None,
             uploaded_ms,
@@ -239,7 +241,8 @@ impl NativeUsageEvent {
             self.unobserved = Some("format_or_length");
             return;
         };
-        let Some(permit) = budget.reserve(required, limit.min(8 * 1024 * 1024)) else {
+        self.observation_limit = limit.min(8 * 1024 * 1024);
+        let Some(permit) = budget.reserve(required, self.observation_limit) else {
             self.unobserved = Some("observation_budget");
             return;
         };
@@ -258,8 +261,15 @@ impl NativeUsageEvent {
             };
             self.remaining = Some(left);
         }
-        if let Some((observer, _)) = &mut self.observer {
+        if let Some((observer, permit)) = &mut self.observer {
             observer.feed(bytes);
+            let held = observer.held();
+            if held > permit.size() && !permit.grow_to(held, self.observation_limit) {
+                self.failed = observer.stream_failed();
+                self.observer = None;
+                self.unobserved = Some("observation_budget");
+                return;
+            }
             // Hyper may release a fixed-length response after the last frame.
             if self.remaining == Some(0) {
                 self.finish();
@@ -291,6 +301,9 @@ impl NativeUsageEvent {
             if self.surface == Surface::Images && self.usage.is_none() {
                 self.image.count = observer.image_count();
             }
+            if self.usage.is_none() && !self.complete_transcript && self.image.count.is_none() {
+                self.unobserved = Some(observer.reason(true));
+            }
         }
     }
 
@@ -319,7 +332,12 @@ impl NativeUsageEvent {
                 event["image_quality"] = quality.into();
             }
         }
-        if let Some(reason) = self.unobserved {
+        // Only a body that was cut still has its observer here.
+        let unfinished = self.observer.as_ref().filter(|_| known == 0);
+        if let Some(reason) = self
+            .unobserved
+            .or_else(|| unfinished.map(|(observer, _)| observer.reason(false)))
+        {
             event["observation_skipped"] = reason.into();
         }
         (event, known)
@@ -416,6 +434,77 @@ mod tests {
         assert!(budget.reserve(exact, exact).is_some());
     }
 
+    fn typed(kind: &str) -> Response {
+        Response::builder()
+            .header("content-type", kind)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[test]
+    fn streams_share_the_budget_by_what_they_hold() {
+        const STREAM: &str = concat!(
+            "data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":5}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let budget = Arc::new(Capacity::default());
+        let limit = 512 * 1024;
+        let open = || {
+            let mut event = NativeUsageEvent::new(identity(), Surface::Chat, None);
+            event.observe(&typed("text/event-stream"), &budget, limit);
+            event
+        };
+        let mut events = (0..12).map(|_| open()).collect::<Vec<_>>();
+        for event in &mut events {
+            event.feed(&STREAM.as_bytes()[..20]);
+        }
+        // A long event takes more of the budget, and only while it is read.
+        let before = budget.used();
+        let mut long = open();
+        long.feed(format!("data: [{}0]", "0,".repeat(50 * 1024)).as_bytes());
+        assert!(budget.used() >= before + 100 * 1024);
+        let mut refused = open();
+        refused.feed(format!("data: [{}0]", "0,".repeat(200 * 1024)).as_bytes());
+        assert!(budget.used() <= limit);
+        let reason = refused.event().0["observation_skipped"].clone();
+        assert_eq!(reason, "observation_budget");
+        drop((long, refused));
+        assert_eq!(budget.used(), before);
+        for mut event in events {
+            event.feed(&STREAM.as_bytes()[20..]);
+            assert_eq!(event.event().1, 1);
+        }
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn plain_and_subtitle_transcripts_use_the_uploaded_duration() {
+        for kind in [
+            "text/plain; charset=utf-8",
+            "text/vtt",
+            "application/x-subrip",
+        ] {
+            for (data, ended, known) in [("hello\n", true, 1), ("", true, 0), ("hel", false, 0)] {
+                let mut event =
+                    NativeUsageEvent::new(identity(), Surface::Transcriptions, Some(1200));
+                event.observe(&typed(kind), &Arc::new(Capacity::default()), 0);
+                event.feed(data.as_bytes());
+                if ended {
+                    event.finish();
+                }
+                let (logged, n) = event.event();
+                assert_eq!(n, known, "{kind} {data}");
+                let duration = logged.get("uploaded_audio_duration_ms");
+                assert_eq!(duration, (known == 1).then_some(&json!(1200)));
+                assert_eq!(logged.get("observation_skipped").is_some(), known == 0);
+            }
+        }
+        // Text on another surface is not a transcript.
+        let mut event = NativeUsageEvent::new(identity(), Surface::Chat, None);
+        event.observe(&typed("text/plain"), &Arc::new(Capacity::default()), 4096);
+        assert_eq!(event.event().0["observation_skipped"], "format_or_length");
+    }
+
     #[test]
     fn flat_images_only_count_complete_observed_output_without_tokens() {
         let request = br#"{"size":"1024x1536","quality":"high","n":7,"prompt":"do-not-log"}"#;
@@ -425,6 +514,9 @@ mod tests {
                 Some(2),
                 0,
             ),
+            (r#"{"data":[{"url":"u?a=1\u0026b=2"}]}"#, Some(1), 0),
+            (r#"{"data":[{"url":"https:\/\/u"}]}"#, Some(1), 0),
+            (r#"{"data":[{"url":"","b64_json":null}]}"#, None, 0),
             (r#"{"data":[{"url":"url-1"},{}]}"#, None, 0),
             (
                 r#"{"data":[{"url":"url-1"}],"usage":{"input_tokens":5,"output_tokens":6}}"#,
@@ -441,11 +533,54 @@ mod tests {
             let (logged, n) = event.event();
             assert_eq!(logged["image_count"], json!(count));
             assert_eq!(n, known);
+            assert_eq!(
+                logged.get("observation_skipped").is_none(),
+                count.is_some() || known == 1
+            );
             if count.is_some() {
                 assert_eq!(logged["image_size"], "1024x1536");
                 assert_eq!(logged["image_quality"], "high");
             }
             assert!(!logged.to_string().contains("do-not-log"));
+        }
+    }
+
+    #[test]
+    fn names_why_an_inspected_answer_has_no_usage() {
+        let large = format!(r#"{{"output":[{}0]}}"#, "0,".repeat(300 * 1024));
+        let reason = |kind: &str, data: &str, ended: bool| {
+            let response = Response::builder()
+                .header("content-type", kind)
+                .body(Body::empty())
+                .unwrap();
+            let mut event = NativeUsageEvent::new(identity(), Surface::Chat, None);
+            event.observe(&response, &Arc::new(Capacity::default()), 8 * 1024 * 1024);
+            event.feed(data.as_bytes());
+            if ended {
+                event.finish();
+            }
+            event.event().0["observation_skipped"].clone()
+        };
+        const JSON: &str = "application/json";
+        const SSE: &str = "text/event-stream";
+        let good = r#"{"usage":{"prompt_tokens":3,"completion_tokens":5}}"#;
+        let bad = r#"{"usage":{"prompt_tokens":3}}"#;
+        let none = r#"{"usage":null}"#;
+        let stream = |chunk: &str| format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        for (kind, data, ended, expected) in [
+            (JSON, good, true, Value::Null),
+            (JSON, bad, true, "invalid_usage".into()),
+            (JSON, none, true, "not_reported".into()),
+            (JSON, &large, true, "too_large".into()),
+            (JSON, &good[..9], false, "incomplete_stream".into()),
+            (SSE, &stream(good), true, Value::Null),
+            (SSE, &stream(bad), true, "invalid_usage".into()),
+            (SSE, &stream(none), true, "not_reported".into()),
+            (SSE, &stream(&large), true, "too_large".into()),
+            (SSE, "data: {}\n\n", true, "incomplete_stream".into()),
+        ] {
+            let shown = &data[..data.len().min(60)];
+            assert_eq!(reason(kind, data, ended), expected, "{kind} {shown}");
         }
     }
 }

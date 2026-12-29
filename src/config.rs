@@ -487,6 +487,12 @@ impl Config {
         Self::load_snapshot(path).map(|(config, _)| config)
     }
 
+    pub fn print_warnings(&self) {
+        for warning in &self.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
+
     pub fn load_snapshot(path: &Path) -> Result<(Self, FileInputs), String> {
         Self::load_candidate(path, &mut None)
     }
@@ -1416,6 +1422,27 @@ routes = ["test:1"]
         std::fs::write(&key, "rotated-secret").unwrap();
         assert_eq!(original, revision(&text));
         assert_eq!(original, revision(&format!("{text}discover = false\n")));
+    }
+
+    /// Clients pin these values. They must survive an upgrade of the gateway.
+    #[test]
+    fn revisions_are_stable_across_releases() {
+        let text = ROUTE.replace(
+            r#"surfaces = { chat = "raw" }"#,
+            r#"surfaces = { chat = "raw", responses = "raw" }
+capabilities = { chat = { vision = false }, responses = { stateful = false, hosted_tools = false } }"#,
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let config = Config::parse(&text, directory.path()).unwrap();
+        let route = &config.routes["test:1"];
+        assert_eq!(
+            route.revision,
+            "aa3127578e886472937799db30ea00efca6b66e67fd4b2d41657f15b37ccd668"
+        );
+        assert_eq!(
+            route.capability_revision,
+            "be5ee3eb77f98461cc5ad7f9a4786fff40af81cab6276766ecd5dfa1377779cd"
+        );
     }
 
     #[test]

@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use memchr::memmem::{self, Finder};
 
 use crate::model::{Model, ModelError};
@@ -56,7 +58,12 @@ impl Boundary {
         for _ in 0..MAX_PARTS {
             let header_end = memmem::find(&tail[..tail.len().min(MAX_HEADERS)], b"\r\n\r\n")
                 .ok_or(ModelError::Invalid)?;
-            let (name, filename) = part_headers(&tail[..header_end]).ok_or(ModelError::Invalid)?;
+            let Part {
+                name,
+                filename,
+                length,
+            } = part_headers(&tail[..header_end]).ok_or(ModelError::Invalid)?;
+            let headers = body.len() - tail.len();
             tail = &tail[header_end + 4..];
             let start = body.len() - tail.len();
             let marker = delimiter.find(tail).ok_or(ModelError::Invalid)?;
@@ -64,6 +71,14 @@ impl Boundary {
             let value = tail[..marker]
                 .strip_suffix(b"\r\n")
                 .ok_or(ModelError::Invalid)?;
+            if let Some(digits) = &length
+                && std::str::from_utf8(&body[headers..][digits.clone()])
+                    .ok()
+                    .and_then(|digits| digits.parse().ok())
+                    != Some(value.len())
+            {
+                return Err(ModelError::Invalid);
+            }
             if name.eq_ignore_ascii_case("model") {
                 if name != "model" || filename || value.len() > 128 {
                     return Err(ModelError::Invalid);
@@ -77,6 +92,7 @@ impl Boundary {
                 model = Some(Model {
                     name,
                     span: start..start + value.len(),
+                    length: length.map(|at| headers + at.start..headers + at.end),
                 });
                 if prefix {
                     return Ok((model.ok_or(ModelError::Missing)?, audio));
@@ -101,10 +117,21 @@ impl Boundary {
     }
 }
 
-fn part_headers(bytes: &[u8]) -> Option<(String, bool)> {
+struct Part {
+    name: String,
+    filename: bool,
+    /// Where the digits of a Content-Length are within the headers.
+    length: Option<Range<usize>>,
+}
+
+fn part_headers(bytes: &[u8]) -> Option<Part> {
     let mut disposition = None;
     let mut content_type_seen = false;
+    let mut encoding_seen = false;
+    let mut length = None;
+    let mut line_end = 0;
     for line in std::str::from_utf8(bytes).ok()?.split("\r\n") {
+        line_end += line.len();
         let (header, value) = line.split_once(':')?;
         if value
             .bytes()
@@ -120,9 +147,26 @@ fn part_headers(bytes: &[u8]) -> Option<(String, bool)> {
                 return None;
             }
             content_type_seen = true;
+        } else if header.eq_ignore_ascii_case("content-length") && length.is_none() {
+            let digits = value.trim_ascii();
+            if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let start = line_end - value.trim_ascii_start().len();
+            length = Some(start..start + digits.len());
+        } else if header.eq_ignore_ascii_case("content-transfer-encoding") && !encoding_seen {
+            // These three leave the bytes as they are.
+            if !["binary", "8bit", "7bit"]
+                .iter()
+                .any(|name| value.trim_ascii().eq_ignore_ascii_case(name))
+            {
+                return None;
+            }
+            encoding_seen = true;
         } else {
             return None;
         }
+        line_end += 2;
     }
     // Content-Disposition uses MIME parameter syntax without the leading media type.
     let disposition: mime::Mime = format!("application/{}", disposition?).parse().ok()?;
@@ -148,7 +192,11 @@ fn part_headers(bytes: &[u8]) -> Option<(String, bool)> {
             _ => return None,
         }
     }
-    Some((name?, filename))
+    Some(Part {
+        name: name?,
+        filename,
+        length,
+    })
 }
 
 #[cfg(test)]

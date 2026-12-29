@@ -146,6 +146,7 @@ impl Fixture {
 [[upstream]]
 name = "claude"
 kind = "anthropic"
+provider = "anthropic"
 base_url = "http://{upstream_addr}/v1"
 key_file = "provider.key"
 allow_plain_http = true
@@ -477,6 +478,10 @@ async fn preserves_native_provider_error() {
     let events = fixture.events("native_usage");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["known_attempts"], 0);
+    let events = fixture.events("anthropic_error");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["error_type"], "overloaded_error");
+    assert_eq!(events[0]["retry_after_s"], 7);
     fixture.seen().await;
     fixture.no_more_calls();
 }
@@ -626,6 +631,20 @@ async fn cancelled_managed_request_records_unknown_attempt() {
 }
 
 #[tokio::test]
+async fn managed_answer_that_stalls_after_its_head_is_a_timeout() {
+    let fixture = Fixture::start(Reply::Stream(Arc::new(Notify::new())), None).await;
+    let response = managed_chat(&fixture, "openai-managed", closed_schema())
+        .header("x-svincolo-timeout-ms", "300")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(response.headers()["x-svincolo-provider-reached"], "true");
+    let error = response_json(response).await;
+    assert_eq!(error["error"]["code"], "upstream_timeout");
+}
+
+#[tokio::test]
 async fn managed_native_translates_and_repairs_with_original_schema() {
     let mut fixture = Fixture::start(
         script([
@@ -648,7 +667,7 @@ async fn managed_native_translates_and_repairs_with_original_schema() {
     assert_eq!(events.len(), 1);
     let event = &events[0];
     assert_eq!(event["caller"], "test");
-    assert_eq!(event["provider"], "claude");
+    assert_eq!(event["provider"], "anthropic");
     assert_eq!(event["upstream_model"], "claude-test");
     assert_eq!(
         event["request_id"],
@@ -1001,7 +1020,7 @@ async fn managed_openai_makes_optional_fields_nullable_and_restores_the_original
     let schema = &format["schema"];
     assert_eq!(
         schema["required"],
-        json!(["items", "optional_number", "required_null"])
+        json!(["items", "required_null", "optional_number"])
     );
     assert_eq!(
         schema["properties"]["optional_number"]["anyOf"],

@@ -9,13 +9,14 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass, fields
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 from fractions import Fraction
 from html import escape
 from typing import Optional
 import csv
 import json
+import math
 import re
 import sys
 
@@ -41,9 +42,16 @@ SURFACE_LABELS = {
 IMAGE_FIELDS = ("image_input_tokens", "image_output_tokens")
 
 
+class PriceError(ValueError):
+    """Names the wrong entry of the price table. It only repeats the operator's own labels."""
+
+
 def read_prices(path):
     with open(path, encoding="utf-8") as stream:
-        table = json.load(stream, parse_float=Decimal)
+        try:
+            table = json.load(stream, parse_float=Decimal, object_pairs_hook=unique_keys)
+        except json.JSONDecodeError as error:
+            raise PriceError(f"price table is not valid JSON at line {error.lineno}") from error
     prices = {}
     for provider, models in object_items(table):
         for model, history in object_items(models):
@@ -55,7 +63,7 @@ def read_prices(path):
                         raise ValueError
                     price = parse_price(rates)
                 except (InvalidOperation, TypeError, ValueError) as error:
-                    raise ValueError(f"invalid rates for {provider}/{model} on {effective}") from error
+                    raise PriceError(f"invalid rates for {provider}/{model} on {effective}") from error
                 entries.append((day, price))
             entries.sort()
             prices[provider, model] = (
@@ -65,9 +73,19 @@ def read_prices(path):
     return prices
 
 
+def unique_keys(pairs):
+    """A template pasted as a second block must not silently replace the first one."""
+    table = {}
+    for key, value in pairs:
+        if key in table:
+            raise PriceError(f"duplicate key {key!r} in the price table. Merge both entries")
+        table[key] = value
+    return table
+
+
 def object_items(value):
     if not isinstance(value, dict):
-        raise ValueError("expected an object in the price table")
+        raise PriceError("expected an object in the price table")
     return value.items()
 
 
@@ -532,7 +550,9 @@ def preflight(path, prices, day):
         price = dated_price(prices, provider, model, day)
         rates = price.resolve({**upstream, **route}) if price else None
         for surface in sorted(route["surfaces"]):
-            if price is None:
+            if upstream.get("disabled"):
+                status = "disabled"  # The router neither lists nor calls these routes.
+            elif price is None:
                 status = "future" if prices.get((provider, model), ([],))[0] else "missing"
             elif rates is None or not rates.compatible(surface):
                 status = "incompatible"
@@ -557,8 +577,22 @@ def write_tsv(groups, output=None):
 
 
 def usd(row):
-    whole, _, fractional = decimal_text(row.known_cost_usd).partition(".")
-    return f"${int(whole):,}.{fractional.ljust(2, '0')}"
+    """HTML with the cost to the cent, or to four digits below a dollar. The title has the exact value."""
+    value = row.known_cost_usd
+    if 0 < value < Fraction(1, 10_000):
+        text = "&lt;$0.0001"
+    else:
+        places = 2
+        if 0 < value < 1:
+            places = 4
+            while value * 10**places < 1000:
+                places += 1
+        whole, part = divmod(math.floor(value * 10**places + Fraction(1, 2)), 10**places)
+        fraction = f"{part:0{places}d}".rstrip("0").ljust(2, "0")
+        text = f"${whole:,}.{fraction}"
+        if whole + Fraction(part, 10**places) == value:
+            return text
+    return f'<span title="${decimal_text(value)}">{text}</span>'
 
 
 def coverage(row):
@@ -685,11 +719,13 @@ document.addEventListener("DOMContentLoaded", () => {
   for (const el of document.querySelectorAll("time[data-local]")) {
     el.insertAdjacentText("afterend", " · " + new Date(el.dateTime).toLocaleString() + " local");
   }
+  const ago = s => s < 60 ? s + " s ago" : s < 3600 ? Math.floor(s / 60) + " min ago" :
+    s < 86400 ? Math.floor(s / 3600) + " h ago" : Math.floor(s / 86400) + " d ago";
   const clock = document.querySelector("[data-snapshot]");
   if (clock) {
     const update = () => {
       const age = Math.max(0, Math.floor(Date.now()/1000 - Number(clock.dataset.snapshot)));
-      clock.textContent = age + " s ago";
+      clock.textContent = ago(age);
       if (age > 90) {
         clock.closest("p").classList.add("stale");
         clock.nextElementSibling.hidden = false;
@@ -697,6 +733,21 @@ document.addEventListener("DOMContentLoaded", () => {
     };
     update();
     setInterval(update, 1000);
+  }
+  for (const button of document.querySelectorAll("[data-copy]")) {
+    const template = button.closest("section").querySelector("textarea");
+    const result = button.nextElementSibling;
+    button.hidden = false;
+    button.addEventListener("click", async () => {
+      result.textContent = "";
+      try {
+        await navigator.clipboard.writeText(template.value);
+        result.textContent = "Copied.";
+      } catch {
+        template.select();
+        result.textContent = "Selected. Copy it with the keyboard or the context menu.";
+      }
+    });
   }
   const filters = document.getElementById("app-filters");
   if (!filters) return;
@@ -725,7 +776,8 @@ document.addEventListener("DOMContentLoaded", () => {
       if (visible) count++;
     }
     result.textContent = count + " matching apps · " + calls + " calls · " +
-      total.toLocaleString("en-US", {style:"currency", currency:"USD", maximumFractionDigits:10}) +
+      total.toLocaleString("en-US", {style:"currency", currency:"USD",
+        maximumFractionDigits: total < 1 ? Math.min(10, 3 - Math.floor(Math.log10(total || 1))) : 2}) +
       " known subtotal" + (partial ? " (partial)" : "");
   };
   filters.addEventListener("input", apply);
@@ -737,22 +789,45 @@ document.addEventListener("DOMContentLoaded", () => {
 """
 
 
-def render_live(page, start, end, status_message, stale, alerts, editor, refreshed_at=None):
+def ago(seconds):
+    """Keep in sync with the live counter in REPORT_SCRIPT."""
+    for unit, size in (("d", 86400), ("h", 3600), ("min", 60)):
+        if seconds >= size:
+            return f"{seconds // size} {unit} ago"
+    return f"{max(0, seconds)} s ago"
+
+
+def month_links(start, end, today):
+    """Shortcuts for the two usual reports. The live page covers this month to date."""
+    this_month = today.replace(day=1)
+    last_day = this_month - timedelta(days=1)
+    last_month = last_day.replace(day=1)
+    links = []
+    for label, href, dates in [("This month", "./", (this_month, today)),
+                               ("Last month", f"?start={last_month}&amp;end={last_day}", (last_month, last_day))]:
+        current = ' aria-current="true"' if (str(start), str(end)) == tuple(map(str, dates)) else ""
+        links.append(f'<a href="{href}"{current}>{label}</a>')
+    return '<nav class="months" aria-label="Report period">' + "".join(links) + "</nav>"
+
+
+def render_live(page, start, end, status_message, stale, alerts, editor, refreshed_at=None, blocked=()):
     """Fill named live slots. An existing snapshot from before slots can still be served."""
     status = ""
     if status_message:
         age = ""
         if refreshed_at is not None:
             stamp = refreshed_at.astimezone(timezone.utc)
+            elapsed = int((datetime.now(timezone.utc) - stamp).total_seconds())
             age = (f' <time data-local datetime="{stamp.isoformat()}" '
-                   f'data-snapshot="{int(stamp.timestamp())}"></time>'
+                   f'data-snapshot="{int(stamp.timestamp())}">{ago(elapsed)}</time>'
                    '<strong role="status" hidden> Stale snapshot. Refresh to check collection.</strong>')
         style = "period stale" if stale else "period"
         status = f'<p class="{style}">{escape(status_message)}{age} <a href="">Refresh</a></p>'
-    notices = "".join(f'<aside>{escape(alert)}</aside>' for alert in alerts)
-    selector = (f'<form class="report-dates" method="get"><label>From <input type="date" name="start" value="{start}" required></label> '
-                f'<label>Through <input type="date" name="end" value="{end}" required></label> '
-                '<button>Show period</button></form>') if start and end else ""
+    notices = ("".join(f'<aside class="blocked">{escape(alert)}</aside>' for alert in blocked)
+               + "".join(f'<aside>{escape(alert)}</aside>' for alert in alerts))
+    selector = (f'<form class="report-dates" method="get"><label>From <input type="date" name="start" value="{escape(str(start))}" required></label> '
+                f'<label>Through <input type="date" name="end" value="{escape(str(end))}" required></label> '
+                f'<button>Show period</button>{month_links(start, end, datetime.now(timezone.utc).date())}</form>') if start and end else ""
     link = f'<a href="{escape(editor, quote=True)}">Aliases &amp; caps</a>' if editor else ""
     if "<!--live-status-->" in page:
         return (page.replace("<!--live-status-->", notices + status, 1)
@@ -804,7 +879,9 @@ def price_repairs(groups):
         repairs.append(f'<section><h3>{escape(provider)} · {escape(model)}</h3>'
                        f'<p>{escape(reason)} · {escape(unit.replace("_", " "))} · since {escape(day)}'
                        f' · {counted(requests, "request")} with pricing gaps</p>'
-                       f'<label>Rate template for {escape(model)}<textarea readonly rows="4">{escape(template)}</textarea></label></section>')
+                       f'<label>Rate template for {escape(model)}<textarea readonly rows="{len(template.splitlines())}">{escape(template)}</textarea></label>'
+                       f'<button type="button" data-copy hidden>Copy template<span class="sr"> for {escape(model)}</span></button>'
+                       '<span role="status"></span></section>')
     return ('<section id="price-repairs" class="panel"><h2>Pricing gaps</h2>'
             '<p>Copy a template and fill in verified USD rates and dates. Merge into your price table. '
             'Missing measurements need usage data. A rate alone cannot resolve ambiguous tiers.</p>'
@@ -884,6 +961,11 @@ def write_html(month, groups, malformed, *, period_label=None):
     completeness = not (total.unknown_usage_attempts or total.unpriced_attempts)
     coverage_text = ("Complete" if completeness else "Partial") if total.attempts else "No activity"
     sections = '<a href="#overview">Overview</a><a href="#apps">Apps</a><a href="#apis">APIs</a>'
+    repairs = price_repairs(groups)
+    unpriced = f"{total.unpriced_attempts:,} unpriced"
+    if repairs:
+        sections += '<a href="#price-repairs">Pricing gaps</a>'
+        unpriced = f'<a href="#price-repairs">{unpriced}</a>'
     export_link = (f'<a class="export" download="svincolo-{month}.tsv" '
                    f'href="data:text/tab-separated-values;base64,{encoded}"><span aria-hidden="true">↓</span> Export TSV</a>')
     print(f"""{report_head(f"Svincolo · Usage & spend · {month}")}
@@ -900,7 +982,7 @@ def write_html(month, groups, malformed, *, period_label=None):
 <div><dt>Text tokens</dt><dd>{text_input + total.output_tokens:,}</dd><small>{text_input:,} input · {total.output_tokens:,} output</small></div>
 <div><dt>Cached input</dt><dd>{total.cache_read_input_tokens + total.cache_creation_input_tokens:,}</dd><small>{total.cache_read_input_tokens:,} read · {total.cache_creation_input_tokens:,} written</small></div>
 <div><dt>Measured audio</dt><dd>{duration_text}</dd><small>{audio_note}</small></div>
-<div><dt>Cost coverage</dt><dd>{coverage_text}</dd><small>{gaps(total)}</small></div></dl>
+<div><dt>Cost coverage</dt><dd>{coverage_text}</dd><small>{total.unknown_usage_attempts:,} missing usage · {unpriced}</small></div></dl>
 <div class="panels"><section id="apps" class="panel" aria-labelledby="apps-title"><div class="panel-head"><h2 id="apps-title">Applications</h2>
 <span class="secondary">{counted(len(apps), "app")}</span></div>""")
     if apps:
@@ -940,12 +1022,12 @@ def write_html(month, groups, malformed, *, period_label=None):
     if not ranked_surfaces:
         print('<p class="empty">No recorded calls.</p>')
     print("</div></section></div>")
-    print(price_repairs(groups))
+    print(repairs)
     print("""<footer><span>Cost basis</span> · Configured provider rates and recorded usage.
 Local provider fees exclude hosting. Tool and storage fees are separate.""")
     if malformed:
         print(f" Skipped {malformed:,} non-JSON log lines.")
-    print('<p><a href="https://github.com/vitofico/svincolo/blob/main/CHANGELOG.md">What’s new</a></p>'
+    print('<p><a href="https://github.com/vitofico/svincolo/blob/main/CHANGELOG.md" rel="noreferrer">What’s new</a></p>'
           '</footer></main></body></html>')
 
 
@@ -968,7 +1050,7 @@ def main():
                 raise ValueError("preflight cannot be combined with a usage report")
             day = date.fromisoformat(args.as_of) if args.as_of else datetime.now(timezone.utc).date()
             rejected = set(args.fail_on.split(",")) if args.fail_on else set()
-            if rejected - {"future", "missing", "incompatible", "free", "priced"}:
+            if rejected - {"future", "missing", "incompatible", "free", "priced", "disabled"}:
                 raise ValueError("unknown preflight rejection category")
             rows = list(preflight(args.preflight, read_prices(args.prices), day))
             print(json.dumps(rows, indent=2))

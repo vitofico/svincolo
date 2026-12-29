@@ -5,6 +5,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     env,
     ffi::OsString,
     io::{self, Read},
@@ -68,15 +69,24 @@ pub fn run(command: &str, args: &[OsString]) -> Result<(), (u8, String)> {
 }
 
 fn run_checked(command: &str, opts: &Options) -> Result<(), (u8, String)> {
-    let (config, inputs) = Config::load_snapshot(&opts.path).map_err(|error| (78, error))?;
+    let (mut config, inputs) = Config::load_snapshot(&opts.path).map_err(|error| (78, error))?;
+    if !config.chat_fallbacks.is_empty() && env::var_os("SVINCOLO_DATABASE_URL").is_none() {
+        config.warnings.push(
+            "server.chat_fallbacks needs SVINCOLO_DATABASE_URL. The router does not start without it"
+                .into(),
+        );
+    }
     if !opts.json {
-        for warning in &config.warnings {
-            eprintln!("warning: {warning}");
-        }
+        config.print_warnings();
     }
     match command {
         "check" => {
             let digest = inputs.digest(&opts.path);
+            let fallbacks: BTreeMap<_, _> = config
+                .chat_fallbacks
+                .keys()
+                .filter_map(|name| Some((name, fallback(&config, name)?)))
+                .collect();
             if opts.json {
                 println!(
                     "{}",
@@ -84,7 +94,7 @@ fn run_checked(command: &str, opts: &Options) -> Result<(), (u8, String)> {
                         "ok":true,"config_sha256":digest,"build_revision":crate::BUILD_REVISION,
                         "routes":config.routes.len(),"callers":config.callers.len(),
                         "disabled_routes":config.disabled_routes,"warnings":config.warnings,
-                        "local_only":config.local_only,
+                        "chat_fallbacks":fallbacks,"local_only":config.local_only,
                         "drain_delay_s":config.drain_delay_s,"grace_s":config.grace_s,
                         "max_body_bytes":config.max_body_bytes,"max_buffered_bytes":config.max_buffered_bytes,
                         "max_in_flight":config.max_in_flight,
@@ -97,6 +107,9 @@ fn run_checked(command: &str, opts: &Options) -> Result<(), (u8, String)> {
                     config.disabled_routes.len(),
                     config.callers.len()
                 );
+                for (name, target) in fallbacks {
+                    println!("chat fallback {name} -> {}", describe(&target));
+                }
                 println!(
                     "config_sha256 {}",
                     digest.expect("configuration input digest")
@@ -125,10 +138,30 @@ fn run_checked(command: &str, opts: &Options) -> Result<(), (u8, String)> {
     Ok(())
 }
 
+/// The second destination that durable Managed Chat may use for a route.
+fn fallback(config: &Config, name: &str) -> Option<Value> {
+    let target = config.chat_fallbacks.get(name)?;
+    let route = config.routes.get(target)?;
+    Some(json!({"route":target,"provider":route.upstream.provider,
+        "upstream_model":route.upstream_model}))
+}
+
+fn describe(fallback: &Value) -> String {
+    let field = |name: &str| fallback[name].as_str().unwrap_or_default();
+    format!(
+        "{} ({}, {})",
+        field("route"),
+        field("provider"),
+        field("upstream_model")
+    )
+}
+
 fn matrix(config: &Config, json_output: bool) {
     let mut rows = Vec::new();
+    let has_fallbacks = !config.chat_fallbacks.is_empty();
     if !json_output {
-        println!("caller\troute\tapi\tmode\tlocality\tmodel\tpermitted\tcallable\tvisible");
+        let extra = if has_fallbacks { "\tfallback" } else { "" };
+        println!("caller\troute\tapi\tmode\tlocality\tmodel\tpermitted\tcallable\tvisible{extra}");
     }
     let callers = config
         .callers
@@ -147,14 +180,24 @@ fn matrix(config: &Config, json_output: bool) {
                 let model = &route.upstream_model;
                 let locality = route.locality.as_str();
                 let api = surface.as_str();
+                let standby = fallback(config, name).filter(|_| surface == Surface::Chat);
                 if json_output {
-                    rows.push(json!({"caller":app,"route":name,"api":api,"mode":mode,
+                    let mut row = json!({"caller":app,"route":name,"api":api,"mode":mode,
                         "locality":locality,"upstream_model":model,"provider":route.upstream.provider,
                         "permitted":allowed,"callable":callable,"visible":visible,
-                        "capabilities":route.capability_row(surface),"route_revision":route.revision}));
+                        "capabilities":route.capability_row(surface),"route_revision":route.revision});
+                    if let Some(standby) = standby {
+                        row["fallback"] = standby;
+                    }
+                    rows.push(row);
                 } else {
+                    let extra = match standby {
+                        Some(standby) => format!("\t{}", describe(&standby)),
+                        None if has_fallbacks => "\t-".into(),
+                        None => String::new(),
+                    };
                     println!(
-                        "{app}\t{name}\t{api}\t{mode}\t{locality}\t{model}\t{allowed}\t{callable}\t{visible}"
+                        "{app}\t{name}\t{api}\t{mode}\t{locality}\t{model}\t{allowed}\t{callable}\t{visible}{extra}"
                     );
                 }
             }
@@ -220,6 +263,12 @@ fn plan(config: &Config, opts: &Options, bytes: &[u8]) -> Result<Value, &'static
         }
         json!({"api":"chat","modes":["raw"],"max_attempts":1,"dropped_params":[]})
     };
+    // The request header that forbids retries also forbids a second provider.
+    if !opts.no_retry
+        && let Some(standby) = fallback(config, &requested.name)
+    {
+        result["fallback"] = standby;
+    }
     result["ok"] = true.into();
     result["route"] = requested.name.into();
     result["route_revision"] = json!(route.revision);

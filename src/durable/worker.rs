@@ -1,63 +1,203 @@
 use super::*;
+use serde_json::{Value, json};
+use tokio::{
+    task::{self, JoinError},
+    time::{Interval, MissedTickBehavior},
+};
+use tokio_postgres::SimpleQueryMessage;
+
+/// The job that each running task owns.
+type Executing = HashMap<task::Id, String>;
 
 pub(in crate::server) async fn run(app: Arc<App>) {
-    let store = app.store.as_ref().unwrap();
     let mut tasks = JoinSet::new();
-    let mut maintenance = tokio::time::interval(Duration::from_millis(500));
+    tokio::select! {
+        () = work(&app, &mut tasks) => {},
+        () = app.cut.cancelled() => tasks.shutdown().await,
+    }
+}
+
+async fn work(app: &Arc<App>, tasks: &mut JoinSet<()>) {
+    let store = app.store.as_ref().unwrap();
+    let mut executing = Executing::new();
+    let mut maintenance = every(Duration::from_millis(500));
+    let mut retention = every(Duration::from_secs(60));
+    let [mut claims, mut recovery, mut cleanup] =
+        ["claim", "maintenance", "retention"].map(Faults::new);
+    let mut claim_at = Instant::now();
     let mut drain = app.draining.subscribe();
     while !*drain.borrow() {
         let max = app.current.borrow().config.max_in_flight;
-        if tasks.len() < max && app.active.used() < max {
+        if tasks.len() < max && app.active.used() < max && Instant::now() >= claim_at {
             match claim(store).await {
-                Ok(Some(row)) => {
-                    let worker = app.clone();
-                    tasks.spawn(execute(worker, row));
-                    continue;
+                Ok(row) => {
+                    claims.clear();
+                    if let Some(row) = row {
+                        let id = row.get("id");
+                        let task = tasks.spawn(execute(app.clone(), row));
+                        executing.insert(task.id(), id);
+                        continue;
+                    }
                 }
                 Err(e) => {
-                    db_fault(e);
-                    if store.db.read().await.is_closed() {
+                    claim_at = Instant::now() + claims.record(&e);
+                    if store.shared().await.is_closed() {
                         break;
                     }
                 }
-                _ => {}
             }
         }
         tokio::select! {
             _ = drain.changed() => break,
-            _ = maintenance.tick() => {
-                let db=store.db.read().await;
-                if let Err(e)=db.batch_execute(include_str!("maintenance.sql")).await {
-                    db_fault(e);
-                }
+            _ = maintenance.tick() => match maintain(store, &executing).await {
+                Ok(()) => recovery.clear(),
+                Err(e) => {recovery.record(&e);},
             },
-            _ = tasks.join_next(), if !tasks.is_empty() => {},
+            _ = retention.tick() => match retire(store).await {
+                Ok(more) => {
+                    cleanup.clear();
+                    if more {retention.reset_immediately();}
+                },
+                Err(e) => {cleanup.record(&e);},
+            },
+            Some(ended) = tasks.join_next_with_id() => settle(&mut executing, ended),
             _ = store.wake.notified() => {},
             _ = tokio::time::sleep(Duration::from_millis(100)) => {},
         }
     }
-    while tasks.join_next().await.is_some() {}
+    while let Some(ended) = tasks.join_next_with_id().await {
+        settle(&mut executing, ended);
+        if let Err(e) = abandon(store, &executing).await {
+            recovery.record(&e);
+        }
+    }
 }
 
+fn settle(executing: &mut Executing, ended: Result<(task::Id, ()), JoinError>) {
+    match ended {
+        Ok((task, ())) => {
+            executing.remove(&task);
+        }
+        Err(e) => {
+            let job = executing.remove(&e.id()).unwrap_or_default();
+            eprintln!("svincolo: durable worker task failed (job {job})");
+        }
+    }
+}
+
+fn every(period: Duration) -> Interval {
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    interval
+}
+
+/// Collapses the log of a repeated failure and spaces out the retries.
+struct Faults {
+    operation: &'static str,
+    count: u32,
+    logged: Instant,
+}
+impl Faults {
+    fn new(operation: &'static str) -> Self {
+        Self {
+            operation,
+            count: 0,
+            logged: Instant::now(),
+        }
+    }
+    fn record(&mut self, e: &Error) -> Duration {
+        self.count = self.count.saturating_add(1);
+        if self.count == 1 {
+            log_fault(self.operation, e);
+            self.logged = Instant::now();
+        } else if self.logged.elapsed() >= Duration::from_secs(30) {
+            eprintln!(
+                "svincolo: durable {} still failing after {} attempts ({})",
+                self.operation,
+                self.count,
+                cause(e)
+            );
+            self.logged = Instant::now();
+        }
+        Duration::from_millis(100 << (self.count - 1).min(6)).min(Duration::from_secs(5))
+    }
+    fn clear(&mut self) {
+        if self.count > 0 {
+            eprintln!(
+                "svincolo: durable {} recovered after {} failures",
+                self.operation, self.count
+            );
+            self.count = 0;
+        }
+    }
+}
+
+// Claims filter charges by time, so removing them late changes no decision.
+async fn retire(store: &Store) -> Result<bool, Error> {
+    const BATCH: i64 = 50;
+    let db = store.shared().await;
+    db.batch_execute("DELETE FROM sv_charges WHERE at<=now()-interval '1 minute'")
+        .await?;
+    let removed = db.execute(include_str!("retention.sql"), &[&BATCH]).await?;
+    Ok(removed == BATCH as u64)
+}
+
+/// Moves jobs whose worker or deadline is gone, and names each of them.
+async fn maintain(store: &Store, executing: &Executing) -> Result<(), Error> {
+    let db = store.shared().await;
+    for message in db.simple_query(include_str!("maintenance.sql")).await? {
+        if let SimpleQueryMessage::Row(row) = message {
+            let field = |name| row.get(name).unwrap_or_default();
+            log_job(
+                field("event"),
+                field("id"),
+                field("actor"),
+                field("upstream"),
+                json!({}),
+            );
+        }
+    }
+    drop(db);
+    abandon(store, executing).await
+}
+
+/// Ends jobs left running by a task that panicked or could not record an
+/// outcome. They would hold a shared slot until a restart.
+async fn abandon(store: &Store, executing: &Executing) -> Result<(), Error> {
+    let executing: Vec<&str> = executing.values().map(String::as_str).collect();
+    let db = store.shared().await;
+    for row in db.query(include_str!("abandon.sql"), &[&executing]).await? {
+        let id = row.get("id");
+        log_job(
+            "job_uncertain",
+            id,
+            row.get("actor"),
+            row.get("upstream"),
+            json!({}),
+        );
+        store.progress(id).notify_waiters();
+    }
+    Ok(())
+}
+
+fn log_job(event: &str, id: &str, actor: &str, upstream: &str, details: Value) {
+    let mut row = json!({"event":event,"request_id":id,"caller":actor,"upstream":upstream});
+    if let (Some(row), Value::Object(details)) = (row.as_object_mut(), details) {
+        row.extend(details);
+    }
+    crate::output::diagnostic(row);
+}
+
+// The run loop ends a job that could not record its outcome.
 async fn execute(app: Arc<App>, row: Row) {
     let store = app.store.as_ref().unwrap();
-    let id: String = row.get("id");
     if let Err(e) = perform(&app, store, row).await {
-        db_fault(e);
-        let db = store.db.read().await;
-        let _ = db
-            .execute(
-                "UPDATE sv_jobs SET state='uncertain',finished=now(),payload=NULL,request=NULL
-          WHERE id=$1 AND state='running' AND worker=pg_backend_pid()",
-                &[&id],
-            )
-            .await;
-        store.progress(&id).notify_waiters();
+        log_fault("result", &e);
     }
 }
 
 async fn claim(store: &Store) -> Result<Option<Row>, Error> {
-    let mut db = store.db.write().await;
+    let mut db = store.exclusive().await;
     let tx = db.transaction().await?;
     // Losing a claim in a database crash requeues an unsent job. The send
     // fence commits durably before any provider call and flushes this too.
@@ -124,20 +264,36 @@ async fn perform(app: &Arc<App>, store: &Store, row: Row) -> Result<(), Error> {
         .headers
         .get("x-svincolo-provider-reached")
         .is_some_and(|v| v == "false");
-    let retry = parts
+    let failure = parts
+        .headers
+        .get("x-svincolo-failure")
+        .filter(|_| refused)
+        .and_then(|v| v.to_str().ok());
+    let unreachable = failure == Some("upstream_unreachable");
+    let capped = failure == Some("provider_spend_cap_reached");
+    let retry_after = parts
         .headers
         .get(header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok()?.parse::<i64>().ok())
+        .and_then(|v| v.to_str().ok()?.parse::<i64>().ok());
+    let retry = retry_after
         .unwrap_or(0)
         // Keep interval arithmetic within PostgreSQL timestamp range.
         .clamp(0, 9_000_000_000_000);
-    if status == 429 && provider {
-        let db = store.db.read().await;
+    let throttled = provider && status == 429;
+    // An overloaded provider refused the work. That says nothing about how
+    // many calls it accepts from us, so only the cooldown is shared.
+    let overloaded = provider && (status == 529 || (status == 503 && retry_after.is_some()));
+    if throttled || overloaded {
+        // Calls sent before a cooldown report the same event. Halve once.
+        let db = store.shared().await;
         db.execute(
-            "INSERT INTO sv_limits VALUES($1,greatest(1,$2::integer/2),now()+$3::bigint*interval '1 second')
-             ON CONFLICT(upstream) DO UPDATE SET capacity=greatest(1,least(sv_limits.capacity,$2)/2),
+            "INSERT INTO sv_limits VALUES($1,CASE WHEN $4 THEN greatest(1,$2::integer/2) ELSE $2 END,
+             now()+$3::bigint*interval '1 second')
+             ON CONFLICT(upstream) DO UPDATE SET
+             capacity=CASE WHEN $4 AND sv_limits.resume_at<=now()
+             THEN greatest(1,least(sv_limits.capacity,$2)/2) ELSE sv_limits.capacity END,
              resume_at=greatest(sv_limits.resume_at,excluded.resume_at)",
-            &[&upstream,&cap,&retry.max(1)]).await?;
+            &[&upstream,&cap,&retry.max(1),&throttled]).await?;
     }
     // A managed repair may follow a billable first response. Replaying
     // the whole job in that case would duplicate the first attempt.
@@ -146,34 +302,49 @@ async fn perform(app: &Arc<App>, store: &Store, row: Row) -> Result<(), Error> {
         .get("x-svincolo-attempts")
         .and_then(|v| v.to_str().ok()?.parse::<u8>().ok())
         .is_some_and(|n| n > 1);
-    let unavailable = (provider && matches!(status, 402 | 429 | 503 | 529))
-        || (refused
-            && parts
-                .headers
-                .get("x-svincolo-failure")
-                .is_some_and(|v| v == "upstream_unreachable" || v == "provider_spend_cap_reached"));
+    let unavailable =
+        (provider && matches!(status, 402 | 429 | 503 | 529)) || unreachable || capped;
     if !no_retry
         && !repaired
         && unavailable
         && attempts < 4
         && let Some((row, message)) = pending
-        && switch_provider(app, store, &row, message).await?
+        && switch_provider(app, store, &row, message, capped).await?
     {
         return Ok(());
     }
-    if job.alternate.is_none()
-        && !no_retry
-        && !repaired
-        && attempts < 4
-        && ((status == 429 && (provider || refused)) || (status == 503 && refused))
+    // This gateway's own limits refused the job before sending, so it only
+    // waits longer. A switched job carries no-retry for the provider's sake.
+    let waiting = refused && matches!(status, 429 | 503) && (!no_retry || job.alternate.is_some());
+    if waiting
+        || (!no_retry && !repaired && attempts < 4 && (throttled || overloaded || unreachable))
     {
-        let delay = retry.max(1i64 << (attempts - 1));
-        let db = store.db.read().await;
-        let changed=db.execute(
-            "UPDATE sv_jobs SET state='queued',sent=false,ready=now()+$2::bigint*interval '1 second'
+        let (delay, unused) = if waiting {
+            (retry.max(1), 1i32)
+        } else {
+            (retry.max(1i64 << (attempts - 1)), 0)
+        };
+        let db = store.shared().await;
+        // Spread waiting jobs so they do not compete for the same token.
+        let changed = db
+            .execute(
+                "UPDATE sv_jobs SET state='queued',sent=false,attempts=attempts-$3,
+             ready=now()+($2::bigint+$3::integer*random())*interval '1 second'
              WHERE id=$1 AND deadline>now()+$2::bigint*interval '1 second'",
-            &[id,&delay]).await?;
+                &[id, &delay, &unused],
+            )
+            .await?;
         if changed == 1 {
+            // A local refusal is already logged as admission_refused.
+            if !waiting {
+                log_job(
+                    "job_retry",
+                    id,
+                    &job.actor,
+                    &upstream,
+                    json!({"attempts":attempts,"status":status,"delay_s":delay}),
+                );
+            }
             return Ok(());
         }
     }
@@ -191,8 +362,7 @@ async fn perform(app: &Arc<App>, store: &Store, row: Row) -> Result<(), Error> {
     let serialized = serde_json::to_string(&fields).unwrap();
     let progress = store.progress(id);
     store
-        .db
-        .read()
+        .shared()
         .await
         .execute(&store.sql.head, &[id, &status, &serialized])
         .await?;
@@ -222,15 +392,14 @@ async fn perform(app: &Arc<App>, store: &Store, row: Row) -> Result<(), Error> {
             break;
         }
         store
-            .db
-            .read()
+            .shared()
             .await
             .execute(&store.sql.chunk, &[id, &seq, &data.as_ref()])
             .await?;
         progress.notify_waiters();
         seq += 1;
     }
-    let db = store.db.read().await;
+    let db = store.shared().await;
     db.execute(&store.sql.finish, &[id, &state]).await?;
     progress.notify_waiters();
     if state == "completed" {
@@ -243,26 +412,44 @@ pub(in crate::server) async fn metrics(app: &App) -> String {
     let Some(store) = &app.store else {
         return String::new();
     };
-    let db = store.db.read().await;
+    let db = store.shared().await;
     let Ok(rows) = db.query(include_str!("metrics.sql"), &[]).await else {
         return "svincolo_durable_up 0\n".into();
     };
     let mut out = "svincolo_durable_up 1\n".to_owned();
     for row in rows {
         let name: &str = row.get(0);
-        for (i, key) in ["queued", "running", "expired", "uncertain"]
-            .iter()
-            .enumerate()
+        for (i, key) in [
+            "queued",
+            "running",
+            "expired",
+            "uncertain",
+            "completed",
+            "failed",
+        ]
+        .iter()
+        .enumerate()
         {
             out.push_str(&format!(
                 "svincolo_durable_{key}{{upstream=\"{name}\"}} {}\n",
                 row.get::<_, i64>(i + 1)
             ));
         }
-        out.push_str(&format!(
-            "svincolo_durable_mean_wait_seconds{{upstream=\"{name}\"}} {}\n",
-            row.get::<_, f64>(5)
-        ));
+        for (i, key) in ["mean_wait", "oldest_queued", "cooldown"]
+            .iter()
+            .enumerate()
+        {
+            out.push_str(&format!(
+                "svincolo_durable_{key}_seconds{{upstream=\"{name}\"}} {}\n",
+                row.get::<_, f64>(i + 7)
+            ));
+        }
+        // Absent until the provider first asks for a pause.
+        if let Some(capacity) = row.get::<_, Option<i32>>(10) {
+            out.push_str(&format!(
+                "svincolo_durable_capacity{{upstream=\"{name}\"}} {capacity}\n"
+            ));
+        }
     }
     out
 }
@@ -274,6 +461,7 @@ async fn switch_provider(
     store: &Store,
     row: &Row,
     mut msg: Message,
+    unsent: bool,
 ) -> Result<bool, Error> {
     let (name, revision) = msg.fallback.take().unwrap();
     let snapshot = Arc::clone(&app.current.borrow());
@@ -283,15 +471,13 @@ async fn switch_provider(
     let Some(caller) = cfg.callers.iter().find(|c| c.name == actor) else {
         return Ok(false);
     };
-    let Some(route) = cfg.routes.get(&name) else {
+    let (Some(route), Some(original)) = (cfg.routes.get(&name), cfg.routes.get(primary)) else {
         return Ok(false);
     };
     if route.revision != revision
         || cfg.chat_fallbacks.get(primary) != Some(&name)
-        || !cfg.routes.get(primary).is_some_and(|r| {
-            msg.headers
-                .iter()
-                .any(|(k, v)| k == "x-svincolo-expect-route-revision" && v == r.revision.as_bytes())
+        || !msg.headers.iter().any(|(k, v)| {
+            k == "x-svincolo-expect-route-revision" && v == original.revision.as_bytes()
         })
     {
         return Ok(false);
@@ -310,7 +496,7 @@ async fn switch_provider(
     ));
     msg.headers
         .push(("x-svincolo-no-retry".into(), b"true".to_vec()));
-    let request = serde_json::to_string(&msg).unwrap();
+    let request = msg.encode();
     let payload: &[u8] = row.get("payload");
     let u = &route.upstream;
     let tpm = u.tokens_per_minute.map(|v| i64::from(v.get()));
@@ -329,7 +515,7 @@ async fn switch_provider(
         .durable_queue_limit
         .map_or(limit, |n| i64::from(n.get()));
     let id: &str = row.get("id");
-    let mut db = store.db.write().await;
+    let mut db = store.exclusive().await;
     let tx = db.transaction().await?;
     tx.batch_execute("SELECT pg_advisory_xact_lock(861017)")
         .await?;
@@ -347,9 +533,19 @@ async fn switch_provider(
                 &limit,
                 &actor,
                 &actor_limit,
+                &i32::from(unsent),
             ],
         )
         .await?;
     tx.commit().await?;
+    if n == 1 {
+        log_job(
+            "job_fallback",
+            id,
+            actor,
+            &original.upstream.name,
+            json!({"provider":original.upstream.provider,"fallback_provider":u.provider}),
+        );
+    }
     Ok(n == 1)
 }

@@ -204,6 +204,15 @@ async fn forwards_raw_bytes_and_isolates_credentials_and_hop_headers() {
         .header("accept-encoding", "gzip")
         .header("cookie", "session=fake")
         .header("forwarded", "for=192.0.2.1")
+        .header("x-forwarded-for", "192.0.2.1")
+        .header("x-real-ip", "192.0.2.1")
+        .header("x-client-ip", "192.0.2.1")
+        .header("true-client-ip", "192.0.2.1")
+        .header("cf-connecting-ip", "192.0.2.1")
+        .header("cf-connecting-ipv6", "2001:db8::1")
+        .header("cf-ipcountry", "IT")
+        .header("via", "1.1 proxy")
+        .header("origin", "https://app.example")
         .header("x-svincolo-tag", "not-for-provider")
         .header("openai-organization", "test-organization")
         .header("openai-project", "test-project")
@@ -231,6 +240,15 @@ async fn forwards_raw_bytes_and_isolates_credentials_and_hop_headers() {
     );
     assert_eq!(seen.headers["openai-beta"], "sample-feature=v1");
     for name in [
+        "x-forwarded-for",
+        "x-real-ip",
+        "x-client-ip",
+        "true-client-ip",
+        "cf-connecting-ip",
+        "cf-connecting-ipv6",
+        "cf-ipcountry",
+        "via",
+        "origin",
         "x-api-key",
         "x-hop",
         "accept-encoding",

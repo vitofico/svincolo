@@ -3,22 +3,37 @@ mod trim;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sse::Events;
-use trim::{LongStringTrimmer, VectorTrimmer};
+use trim::{LongStringTrimmer, VECTOR_LIMIT, VectorTrimmer};
 
 use crate::config::Surface;
 
 // JSON uses one buffer. SSE uses separate buffers for the current line and
 // its event's data, each capped independently.
 pub const MAX_BUFFER_BYTES: usize = 512 * 1024;
+// Most answers never hold more than this. The observer grows its share later.
+const FIRST_RESERVATION: usize = 16 * 1024;
 
 /// Billing uses mutually exclusive categories, unlike provider wire totals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Tokens {
+    #[serde(deserialize_with = "or_default")]
     pub input_tokens: u64,
+    #[serde(deserialize_with = "or_default")]
     pub cache_read_input_tokens: u64,
+    #[serde(deserialize_with = "or_default")]
     pub cache_creation_input_tokens: u64,
+    #[serde(deserialize_with = "or_default")]
     pub output_tokens: u64,
+}
+
+/// Some providers send null for a counter that does not apply.
+pub(crate) fn or_default<'de, D, T>(de: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::deserialize(de).map(Option::unwrap_or_default)
 }
 
 impl Tokens {
@@ -99,15 +114,24 @@ impl From<[u64; 4]> for Units {
 pub struct NativeUsage {
     surface: Surface,
     body: Body,
+    stopped: Option<&'static str>,
 }
+
+// Why an inspected answer has no usage. Logged as observation_skipped.
+const TOO_LARGE: &str = "too_large";
+const INVALID_USAGE: &str = "invalid_usage";
+const NOT_REPORTED: &str = "not_reported";
+const INCOMPLETE_STREAM: &str = "incomplete_stream";
 
 enum Body {
     Ignore,
     Json(Vec<u8>, usize),
     Embeddings(Vec<u8>, VectorTrimmer),
-    // Image answers carry megabytes of base64, so long strings are cut short.
-    Images(Vec<u8>, LongStringTrimmer),
+    // Long answers and images carry megabytes of text, so strings are cut.
+    Trimmed(Vec<u8>, LongStringTrimmer),
     Events(Box<Events>),
+    // A transcript in plain text or as subtitles, and whether it has any bytes.
+    Transcript(bool),
 }
 
 impl NativeUsage {
@@ -116,69 +140,106 @@ impl NativeUsage {
         let json = media_type.eq_ignore_ascii_case("application/json");
         let body = if surface == Surface::Embeddings && json {
             Body::Embeddings(Vec::new(), VectorTrimmer::default())
-        } else if surface == Surface::Images {
-            if json {
-                Body::Images(Vec::new(), LongStringTrimmer::default())
-            } else {
-                Body::Ignore
-            }
         } else if json {
-            Body::Json(Vec::new(), MAX_BUFFER_BYTES)
-        } else if surface != Surface::Embeddings
+            Body::Trimmed(Vec::new(), LongStringTrimmer::default())
+        } else if !matches!(surface, Surface::Embeddings | Surface::Images)
             && media_type.eq_ignore_ascii_case("text/event-stream")
         {
             Body::Events(Box::default())
+        } else if surface == Surface::Transcriptions
+            && ["text/plain", "text/vtt", "application/x-subrip"]
+                .iter()
+                .any(|kind| media_type.eq_ignore_ascii_case(kind))
+        {
+            Body::Transcript(false)
         } else {
             Body::Ignore
         };
-        Self { surface, body }
+        Self {
+            surface,
+            body,
+            stopped: None,
+        }
     }
 
+    /// The memory to reserve before the first byte. See `held` for the rest.
     pub fn reservation(&mut self, length: Option<u64>) -> Option<usize> {
         // Small fixed-length JSON bodies can take the ordinary path even for
         // images and embeddings. Cap vector capacity at the reserved size.
         match self.body {
             Body::Ignore => None,
-            Body::Events(_) => Some(2 * MAX_BUFFER_BYTES),
+            Body::Transcript(_) => Some(0),
+            Body::Events(_) => Some(FIRST_RESERVATION),
             _ if length.is_some_and(|n| n <= MAX_BUFFER_BYTES as u64) => {
                 let size = length?.max(1) as usize;
                 self.body = Body::Json(Vec::new(), size);
                 Some(size)
             }
-            Body::Json(..) => length.is_none().then_some(MAX_BUFFER_BYTES),
-            Body::Images(..) => Some(MAX_BUFFER_BYTES),
-            Body::Embeddings(..) => Some(MAX_BUFFER_BYTES * 2),
+            _ => Some(FIRST_RESERVATION),
+        }
+    }
+
+    /// The memory that the buffers take now.
+    pub fn held(&self) -> usize {
+        match &self.body {
+            Body::Json(buffer, _) | Body::Trimmed(buffer, _) | Body::Embeddings(buffer, _) => {
+                buffer.capacity()
+            }
+            Body::Events(events) => events.held(),
+            Body::Transcript(_) | Body::Ignore => 0,
         }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
-        match &mut self.body {
+        let stopped = match &mut self.body {
             Body::Json(buffer, limit) => {
-                if bytes.len() <= *limit - buffer.len() {
+                let fits = bytes.len() <= *limit - buffer.len();
+                if fits {
                     append(buffer, bytes, *limit);
-                } else {
-                    self.body = Body::Ignore;
                 }
+                (!fits).then_some(TOO_LARGE)
             }
             Body::Embeddings(buffer, trimmer) => {
-                if !trimmer.feed(buffer, bytes) {
-                    self.body = Body::Ignore;
-                }
+                (!trimmer.feed(buffer, bytes)).then_some(if buffer.len() >= VECTOR_LIMIT {
+                    TOO_LARGE
+                } else {
+                    INVALID_USAGE
+                })
             }
-            Body::Images(buffer, trimmer) => {
-                if !trimmer.feed(buffer, bytes) {
-                    self.body = Body::Ignore;
-                }
+            Body::Trimmed(buffer, trimmer) => (!trimmer.feed(buffer, bytes)).then_some(TOO_LARGE),
+            Body::Events(events) => {
+                events.feed(self.surface, bytes);
+                None
             }
-            Body::Events(events) => events.feed(self.surface, bytes),
-            Body::Ignore => {}
+            Body::Transcript(filled) => {
+                *filled |= !bytes.is_empty();
+                None
+            }
+            Body::Ignore => None,
+        };
+        if stopped.is_some() {
+            self.stopped = stopped;
+            self.body = Body::Ignore;
+        }
+    }
+
+    /// Explains a missing result. A body can end before all of it was seen.
+    pub fn reason(&self, ended: bool) -> &'static str {
+        match &self.body {
+            Body::Ignore => self.stopped.unwrap_or(NOT_REPORTED),
+            Body::Events(events) => events.reason(),
+            _ if !ended => INCOMPLETE_STREAM,
+            Body::Transcript(_) => NOT_REPORTED,
+            Body::Json(buffer, _) | Body::Trimmed(buffer, _) | Body::Embeddings(buffer, _) => {
+                unreported(buffer)
+            }
         }
     }
 
     pub fn finish(&mut self) -> Option<Units> {
         match &mut self.body {
             Body::Embeddings(_, state) if !state.complete() => None,
-            Body::Json(buffer, _) | Body::Images(buffer, _) | Body::Embeddings(buffer, _) => {
+            Body::Json(buffer, _) | Body::Trimmed(buffer, _) | Body::Embeddings(buffer, _) => {
                 let envelope: UsageEnvelope<'_> = serde_json::from_slice(buffer).ok()?;
                 match self.surface {
                     Surface::Embeddings => decode::<EmbeddingUsage>(envelope.usage)?.units(),
@@ -214,7 +275,7 @@ impl NativeUsage {
             #[serde(deserialize_with = "count_images")]
             data: u64,
         }
-        let (Body::Images(buffer, _) | Body::Json(buffer, _)) = &self.body else {
+        let (Body::Trimmed(buffer, _) | Body::Json(buffer, _)) = &self.body else {
             return None;
         };
         let answer: Answer<'_> = serde_json::from_slice(buffer).ok()?;
@@ -229,7 +290,8 @@ impl NativeUsage {
         }
 
         match (&self.body, self.surface) {
-            (Body::Json(buffer, _), Surface::Transcriptions) => {
+            (Body::Transcript(filled), _) => *filled,
+            (Body::Json(buffer, _) | Body::Trimmed(buffer, _), Surface::Transcriptions) => {
                 serde_json::from_slice::<Transcript>(buffer)
                     .is_ok_and(|transcript| transcript.text.get().starts_with('"'))
             }
@@ -250,12 +312,18 @@ fn count_images<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u64, D::Error
         fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<u64, A::Error> {
             #[derive(Deserialize)]
             struct Image<'a> {
-                b64_json: Option<&'a str>,
-                url: Option<&'a str>,
+                // Raw text, because a string with escapes cannot be borrowed.
+                #[serde(borrow)]
+                b64_json: Option<&'a RawValue>,
+                #[serde(borrow)]
+                url: Option<&'a RawValue>,
             }
+            let filled = |field: Option<&RawValue>| {
+                field.is_some_and(|raw| raw.get().starts_with('"') && raw.get().len() > 2)
+            };
             let mut count = 0;
             while let Some(image) = seq.next_element::<Image<'de>>()? {
-                if image.b64_json.is_none_or(str::is_empty) && image.url.is_none_or(str::is_empty) {
+                if !filled(image.b64_json) && !filled(image.url) {
                     return Err(serde::de::Error::custom("incomplete image result"));
                 }
                 count += 1;
@@ -266,8 +334,16 @@ fn count_images<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u64, D::Error
     de.deserialize_seq(Counter)
 }
 
-fn fits(buffer: &[u8], bytes: &[u8]) -> bool {
-    bytes.len() <= MAX_BUFFER_BYTES - buffer.len()
+fn unreported(body: &[u8]) -> &'static str {
+    #[derive(Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        usage: Option<&'a RawValue>,
+    }
+    match serde_json::from_slice::<Envelope<'_>>(body) {
+        Ok(Envelope { usage: None }) => NOT_REPORTED,
+        _ => INVALID_USAGE,
+    }
 }
 
 fn append(buffer: &mut Vec<u8>, bytes: &[u8], limit: usize) {
@@ -363,9 +439,9 @@ fn decode<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
 #[derive(Deserialize)]
 struct MessageUsage<'a> {
     input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     cache_read_input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     cache_creation_input_tokens: u64,
     cache_creation: Option<CacheCreation>,
     service_tier: Option<&'a str>,
@@ -424,7 +500,9 @@ struct ResponseUsage {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct InputDetails {
+    #[serde(deserialize_with = "or_default")]
     cached_tokens: u64,
+    #[serde(deserialize_with = "or_default")]
     cache_write_tokens: u64,
 }
 
@@ -617,6 +695,28 @@ mod tests {
                 observer.feed(chunk);
             }
             assert_eq!(observer.terminal(), Some(Units::from([4, 5, 3, 5])));
+        }
+    }
+
+    #[test]
+    fn reads_streamed_usage_next_to_a_repeated_large_output() {
+        let long = "漢\\n\\\"A".repeat(1024 * 1024 / 8);
+        let events = format!(
+            "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":\
+             {{\"output\":[{{\"result\":\"{long}\"}}],{}}}\n\n",
+            &RESPONSE[1..]
+        );
+        assert!(events.len() > 2 * MAX_BUFFER_BYTES);
+        for seed in 1..=5usize {
+            let mut observer = NativeUsage::new(Surface::Responses, "text/event-stream");
+            let (mut rest, mut n) = (events.as_bytes(), seed);
+            while !rest.is_empty() {
+                n = (n * 7919 + 13) % 65_521;
+                let (chunk, tail) = rest.split_at((n + 1).min(rest.len()));
+                observer.feed(chunk);
+                rest = tail;
+            }
+            assert_eq!(observer.finish(), Some(Units::from([4, 5, 3, 5])));
         }
     }
 
@@ -961,6 +1061,29 @@ mod contract_tests {
             );
             assert_eq!(left.map(|u| u.tokens.input_tokens), expected);
         }
+        for (surface, body, input) in [
+            (
+                Surface::Messages,
+                r#"{"usage":{"input_tokens":4,"output_tokens":2,"cache_read_input_tokens":null,"cache_creation_input_tokens":null}}"#,
+                4,
+            ),
+            (
+                Surface::Chat,
+                r#"{"usage":{"prompt_tokens":4,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":null,"cache_write_tokens":null}}}"#,
+                4,
+            ),
+            (
+                Surface::Responses,
+                r#"{"usage":{"input_tokens":4,"output_tokens":2,"input_tokens_details":{"cached_tokens":null}}}"#,
+                4,
+            ),
+        ] {
+            let expected = Units::from([input, 0, 0, 2]);
+            assert_eq!(reported(surface, body.as_bytes()), Some(expected));
+            // Only the optional cache counters may be null.
+            let required = body.replace(":4", ":null");
+            assert_eq!(reported(surface, required.as_bytes()), None);
+        }
         let good=br#"{"usage":{"input_tokens":1,"output_tokens":3,"cache_creation_input_tokens":9,"cache_creation":{"ephemeral_5m_input_tokens":2,"ephemeral_1h_input_tokens":7},"service_tier":"standard"}}"#;
         let measured = reported(Surface::Messages, good).unwrap();
         assert_eq!(
@@ -970,6 +1093,43 @@ mod contract_tests {
         assert_eq!(measured.service_tier, Some("standard"));
         let bad = String::from_utf8_lossy(good).replace(":9", ":8");
         assert_eq!(reported(Surface::Messages, bad.as_bytes()), None);
+    }
+
+    #[test]
+    fn long_strings_are_not_held_to_read_the_usage_after_them() {
+        // 384 vectors of 1536 values, as the OpenAI SDKs request them.
+        let vector = "AbC+/9".repeat(8192 / 6);
+        let rows = (0..384)
+            .map(|n| format!(r#"{{"object":"embedding","index":{n},"embedding":"{vector}"}}"#))
+            .collect::<Vec<_>>();
+        let batch = format!(
+            r#"{{"object":"list","data":[{}],"model":"text-embedding-3-large","usage":{{"prompt_tokens":62,"total_tokens":62}}}}"#,
+            rows.join(",")
+        );
+        assert!(batch.len() > 3 * 1000 * 1000);
+        let text = r#"an escaped \"word\" · "#.repeat(1024 * 1024 / 20);
+        let chat = format!(
+            r#"{{"choices":[{{"message":{{"content":"{text}"}}}}],"usage":{{"prompt_tokens":9,"completion_tokens":2}}}}"#
+        );
+        assert!(chat.len() > 1024 * 1024);
+        for (surface, body, units) in [
+            (Surface::Embeddings, &batch, [62, 0, 0, 0]),
+            (Surface::Chat, &chat, [9, 0, 0, 2]),
+        ] {
+            for (size, length) in [(7, None), (8191, Some(body.len() as u64))] {
+                let mut observer = NativeUsage::new(surface, "application/json");
+                assert_eq!(observer.reservation(length), Some(FIRST_RESERVATION));
+                for chunk in body.as_bytes().chunks(size) {
+                    observer.feed(chunk);
+                }
+                assert!(observer.held() < 64 * 1024, "{}", observer.held());
+                assert_eq!(observer.finish(), Some(Units::from(units)), "{surface:?}");
+            }
+        }
+        // An answer that ends inside a vector has no usage.
+        let mut observer = NativeUsage::new(Surface::Embeddings, "application/json");
+        observer.feed(&batch.as_bytes()[..1000]);
+        assert_eq!(observer.finish(), None);
     }
 
     #[test]

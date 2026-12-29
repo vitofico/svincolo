@@ -7,6 +7,19 @@ const path = require("node:path");
 const os = require("node:os");
 const { pathToFileURL } = require("node:url");
 
+// Fields below 16 px make iOS zoom the page.
+async function touch(browser, directory) {
+  const page = await browser.newPage({viewport: {width: 320, height: 700}, hasTouch: true, isMobile: true, offline: true});
+  await page.goto(pathToFileURL(path.join(directory, "report.html")).href);
+  const fields = await page.locator(".report-dates :is(input,button), #app-filters :is(input,select,button), .appearance select")
+    .evaluateAll(all => all.map(el => [el.name || el.textContent, parseFloat(getComputedStyle(el).fontSize), el.getBoundingClientRect().height]));
+  assert.equal(fields.length, 9);
+  for (const [name, size, height] of fields) assert.ok(size >= 16 && height >= 44, `${name}: ${size}px, ${height}px high`);
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+  assert.ok(overflow <= 1, "touch viewport overflows by " + overflow);
+  await page.close();
+}
+
 async function check(browser, directory, width, zoom) {
   const timezoneId = zoom === 2 ? "America/New_York" : "Europe/Madrid";
   const page = await browser.newPage({timezoneId, locale: "en-GB", viewport: {width: width / zoom, height: 900 / zoom}, deviceScaleFactor: zoom, offline: true});
@@ -49,10 +62,31 @@ async function check(browser, directory, width, zoom) {
   assert.equal(await page.locator("#apps details:visible").count(), 0);
   await page.locator("#app-filters button").click();
   await page.locator("#apps details:visible").nth(49).waitFor();
-  await page.clock.fastForward(92000);
-  assert.match(await page.locator("p.period.stale").innerText(), /Stale snapshot/);
+  await page.clock.fastForward(45000);
+  assert.match(await page.locator("p.period").innerText(), /Last refreshed 45 s ago ·/);
+  await page.clock.fastForward(47000);
+  assert.match(await page.locator("p.period.stale").innerText(), / 1 min ago · .*Stale snapshot/);
+  await page.clock.fastForward(3 * 3600 * 1000);
+  assert.deepEqual((await page.locator("p.period").innerText()).match(/\d+ \w+ ago/g), ["3 h ago"]);
   await page.locator("p.period a").click();
   assert.equal(await page.locator("[name=start]").inputValue(), "2026-11-01");
+  const area = page.locator("#price-repairs textarea");
+  if (width / zoom === 1280) assert.ok(await area.evaluate(el => el.scrollHeight <= el.clientHeight), "the template scrolls");
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard",
+    {configurable: true, value: {writeText: async text => { window.copied = text; }}}));
+  const copy = page.getByRole("button", {name: "Copy template for model"});
+  await copy.click();
+  assert.equal(await page.locator("#price-repairs [role=status]").innerText(), "Copied.");
+  assert.deepEqual(Object.keys(JSON.parse(await page.evaluate(() => copied))), ["unpriced"]);
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", {configurable: true, value: undefined}));
+  await copy.click();
+  assert.match(await page.locator("#price-repairs [role=status]").innerText(), /^Selected/);
+  assert.equal(await area.evaluate(el => el.selectionEnd - el.selectionStart), (await area.inputValue()).length);
+  await load("stale");
+  if (width / zoom >= 960) {
+    const title = await page.locator("h1").evaluate(el => el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight));
+    assert.ok(title < 1.5, "the stale message squeezes the title");
+  }
   await load("aliases");
   await tabTo("select[name=model]");
   await page.keyboard.press("s");
@@ -61,9 +95,30 @@ async function check(browser, directory, width, zoom) {
     assert.equal(await page.getByRole("combobox", {name:new RegExp("for " + name + "$")}).count(),1);
     assert.equal(await page.getByRole("button", {name:"Review destination for " + name}).count(),1);
   }
+  // Only the first of two quick submissions leaves the page.
+  await page.evaluate(() => {
+    window.sent = 0;
+    addEventListener("submit", e => { sent += !e.defaultPrevented; e.preventDefault(); });
+  });
+  const review = page.getByRole("button", {name:"Review destination for notes"});
+  await review.dblclick();
+  assert.equal(await page.evaluate(() => sent), 1);
+  await page.evaluate(() => dispatchEvent(new Event("pageshow")));
+  await review.click();
+  assert.equal(await page.evaluate(() => sent), 2);
+  await load("saved");
+  await page.waitForFunction(() => document.activeElement.role === "status");
+  assert.equal(await page.locator("#cap-app-spunto :focus").innerText(), "Spending cap saved.");
+  assert.ok(await page.evaluate(() => {
+    const box = document.activeElement.getBoundingClientRect();
+    return box.top >= 0 && box.bottom <= innerHeight;
+  }), "saved notice is off screen");
   await load("error");
   await page.waitForFunction(() => document.activeElement.id === "form-error");
   assert.equal(await page.getByRole("textbox",{name:"Soft USD for app spunto"}).inputValue(),"0,250");
+  assert.equal(await page.locator("[aria-invalid=true]").count(), 1);
+  assert.match(await page.locator("#cap-app-spunto").ariaSnapshot(), /Ambiguous amount/);
+  assert.equal(await page.locator("#form-error a").getAttribute("href"), "#cap-app-spunto");
   const stamp = page.locator("time[data-local]:visible").first();
   assert.equal(await stamp.getAttribute("datetime"), "2026-10-25T01:00:00+00:00");
   const window = await stamp.locator("..").innerText();
@@ -83,7 +138,8 @@ async function check(browser, directory, width, zoom) {
   try {
     execFileSync("python3", ["-B", "tests/ui_fixture.py",directory]);
     browser = await chromium.launch({executablePath: process.env.CHROMIUM});
-    for (const [width, zoom] of [[320,1],[1280,1],[1280,2]]) await check(browser,directory,width,zoom);
+    await touch(browser, directory);
+    for (const [width, zoom] of [[320,1],[960,1],[1280,1],[1280,2]]) await check(browser,directory,width,zoom);
   } finally {
     if (browser) await browser.close();
     fs.rmSync(directory, {recursive:true,force:true});

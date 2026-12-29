@@ -50,6 +50,10 @@ pub struct Reservation {
 }
 
 impl Reservation {
+    pub fn size(&self) -> usize {
+        self.count
+    }
+
     pub fn grow_to(&mut self, count: usize, limit: usize) -> bool {
         assert!(count >= self.count);
         if count == self.count {
@@ -178,6 +182,7 @@ pub async fn reload(
     mut inputs: Arc<FileInputs>,
     mut admission: Admission,
     current: &watch::Sender<Arc<Snapshot>>,
+    durable: bool,
     mut signal: ReloadSignal,
 ) {
     let mut status = crate::telemetry::ReloadStatus::new();
@@ -188,10 +193,11 @@ pub async fn reload(
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_error = None;
     loop {
-        tokio::select! {
-            _ = ticks.tick() => {},
-            () = signal.recv() => {},
-        }
+        // Someone who asks for a reload gets an answer in the log each time.
+        let requested = tokio::select! {
+            _ = ticks.tick() => false,
+            () = signal.recv() => true,
+        };
         let files = Arc::clone(&inputs);
         let candidate_path = path.clone();
         let (candidate, digest) = tokio::task::spawn_blocking(move || {
@@ -206,24 +212,32 @@ pub async fn reload(
         .await
         .unwrap_or_else(|_| (Err("configuration reader failed".into()), None));
         let previous = Arc::clone(&current.borrow());
-        let (next, loaded) = match candidate {
-            Ok(Some((config, files))) if config.listen == previous.config.listen => (config, files),
+        let accepted = candidate.and_then(|found| {
+            if let Some((config, _)) = &found {
+                if config.listen != previous.config.listen {
+                    return Err("server.listen changes require restart".into());
+                }
+                crate::server::durable::check(config, durable)?;
+            }
+            Ok(found)
+        });
+        let (next, loaded) = match accepted {
+            Ok(Some(found)) => found,
             Ok(None) => {
                 if status.rejected() {
                     status.record(&path, &inputs, generation, None).await;
                 }
                 last_error = None;
+                if requested {
+                    eprintln!("svincolo: configuration unchanged");
+                }
                 continue;
             }
-            other => {
-                let error = match other {
-                    Err(error) => error,
-                    _ => "server.listen changes require restart".into(),
-                };
+            Err(error) => {
                 status
                     .record(&path, &inputs, generation, Some((&error, digest)))
                     .await;
-                if last_error.as_ref() != Some(&error) {
+                if requested || last_error.as_ref() != Some(&error) {
                     eprintln!("svincolo: configuration reload rejected: {error}");
                     last_error = Some(error);
                 }
@@ -238,11 +252,13 @@ pub async fn reload(
         if next.local_only {
             cloud.cancel();
         }
-        current.send_replace(admission.snapshot(next, cloud));
+        let snapshot = admission.snapshot(next, cloud);
+        current.send_replace(Arc::clone(&snapshot));
         inputs = Arc::new(loaded);
         generation = current.borrow().generation;
         status.record(&path, &inputs, generation, None).await;
         last_error = None;
         eprintln!("svincolo: configuration reloaded");
+        snapshot.config.print_warnings();
     }
 }

@@ -36,6 +36,12 @@ if [[ "$state" != published ]]; then
     done
     digest=$(python3 scripts/prepare-release.py "$work/candidates" "$work" "$GITHUB_SHA" "$version")
     python3 scripts/prepare-release.py --verify "$work/assets"
+    # On a retry the new tag already points at this commit, so search from its parent.
+    previous=$(git describe --tags --abbrev=0 --match '[0-9]*.[0-9]*.[0-9]*' "$GITHUB_SHA^" 2>/dev/null || true)
+    if [[ -n "$previous" ]]; then
+        printf '\n## Changes since %s\n\n' "$previous"
+        git log --format='- %s' "$previous..$GITHUB_SHA"
+    fi > "$work/changes.md"
     cd "$work/assets"
     sha256sum svincolo-linux-* svincolo-collector.tar.gz LICENSE ATTRIBUTION.json release.json RELEASE.md > SHA256SUMS
     cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
@@ -55,7 +61,7 @@ if [[ "$state" != published ]]; then
     fi
     gh release upload "$version" --repo "$GITHUB_REPOSITORY" --clobber ./*
     {
-        cat RELEASE.md
+        cat RELEASE.md "$work/changes.md"
         printf '\nLinux amd64 and arm64. Container %s. Signed image index %s.\n' "$image:$version" "$image@$digest"
     } > "$work/notes.md"
     gh release edit "$version" --repo "$GITHUB_REPOSITORY" --draft=false --latest \

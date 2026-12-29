@@ -33,10 +33,32 @@ fn rewrite(schema: &mut Value, depth: usize) -> Option<()> {
 
     let object = has_type(types, "object");
     let array = has_type(types, "array");
-    if fields.keys().any(|key| match key.as_str() {
+    let number = has_type(types, "number") || has_type(types, "integer");
+    let string = has_type(types, "string");
+    // Leave every other keyword to prompt mode. A caller that forbids retries
+    // could not step down when the provider refuses it.
+    if fields.iter().any(|(key, value)| match key.as_str() {
         "type" | "enum" | "const" | "title" | "description" => false,
         "properties" | "additionalProperties" | "required" => !object,
-        "items" => !array,
+        "items" | "minItems" | "maxItems" => !array,
+        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" => !number,
+        "format" => {
+            !string
+                || !matches!(
+                    value.as_str(),
+                    Some(
+                        "date-time"
+                            | "time"
+                            | "date"
+                            | "duration"
+                            | "email"
+                            | "hostname"
+                            | "ipv4"
+                            | "ipv6"
+                            | "uuid"
+                    )
+                )
+        }
         _ => true,
     }) {
         return None;
@@ -119,6 +141,45 @@ pub(super) fn restore_optional(schema: &Value, instance: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_stay_native_only_on_the_type_they_apply_to() {
+        let kept = |child: Value| {
+            let schema = json!({"type":"object","additionalProperties":false,
+                "required":["value"],"properties":{"value":child}});
+            let rewritten = strict(&schema);
+            assert!(rewritten.as_ref().is_none_or(|r| *r == schema));
+            rewritten.is_some()
+        };
+        let limits = |kind: &str, key: &str, value: Value| {
+            let mut child = json!({"type":[kind, "null"],(key):value});
+            if kind == "array" {
+                child["items"] = json!({"type":"string"});
+            }
+            kept(child)
+        };
+        const KINDS: [&str; 5] = ["integer", "number", "array", "string", "boolean"];
+        for (key, value, allowed) in [
+            ("minimum", json!(1), &KINDS[..2]),
+            ("maximum", json!(1), &KINDS[..2]),
+            ("exclusiveMinimum", json!(1), &KINDS[..2]),
+            ("exclusiveMaximum", json!(1), &KINDS[..2]),
+            ("multipleOf", json!(5), &KINDS[..2]),
+            ("minItems", json!(1), &KINDS[2..3]),
+            ("maxItems", json!(1), &KINDS[2..3]),
+            ("format", json!("date-time"), &KINDS[3..4]),
+            ("format", json!("uri"), &[]),
+            ("pattern", json!("^a"), &[]),
+            ("minLength", json!(1), &[]),
+            ("uniqueItems", json!(true), &[]),
+        ] {
+            for kind in KINDS {
+                let expected = allowed.contains(&kind);
+                assert_eq!(limits(kind, key, value.clone()), expected, "{key} {kind}");
+            }
+        }
+    }
+
     #[test]
     fn nested_optional_fields_survive_generated_roundtrips() {
         for n in 0..500 {

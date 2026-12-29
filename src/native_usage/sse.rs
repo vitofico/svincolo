@@ -1,12 +1,17 @@
 use super::{
-    MAX_BUFFER_BYTES, MessageDelta, RawValue, Surface, TranscriptionUsage, Units, UsageEnvelope,
-    append, decode, fits, usage,
+    INCOMPLETE_STREAM, INVALID_USAGE, LongStringTrimmer, MAX_BUFFER_BYTES, MessageDelta,
+    NOT_REPORTED, RawValue, Surface, TOO_LARGE, TranscriptionUsage, Units, UsageEnvelope, append,
+    decode, unreported, usage,
 };
 use serde::Deserialize;
 
 #[derive(Default)]
 pub(super) struct Events {
+    // Responses end with one event that repeats the whole output next to its
+    // usage. Long strings are cut before they are buffered. A JSON string
+    // cannot span lines, so each line starts with a fresh trimmer.
     line: Vec<u8>,
+    trimmer: LongStringTrimmer,
     data: Vec<u8>,
     kind: Option<Kind>,
     has_data: bool,
@@ -17,6 +22,7 @@ pub(super) struct Events {
     pub(super) failed: bool,
     result: Option<Units>,
     invalid_usage: bool,
+    issue: Option<&'static str>,
     anthropic: Option<Units>,
     chat: Option<Units>,
     anthropic_delta: bool,
@@ -50,9 +56,23 @@ impl Kind {
 }
 
 impl Events {
+    pub(super) fn held(&self) -> usize {
+        self.line.capacity() + self.data.capacity()
+    }
+
     // Invalid billing data must not prevent a later provider error from being observed.
     pub(super) fn result(&self) -> Option<Units> {
         self.result.filter(|_| !self.invalid_usage)
+    }
+
+    pub(super) fn reason(&self) -> &'static str {
+        self.issue.unwrap_or(if self.invalid_usage {
+            INVALID_USAGE
+        } else if self.done && !self.failed {
+            NOT_REPORTED
+        } else {
+            INCOMPLETE_STREAM
+        })
     }
 
     pub(super) fn feed(&mut self, surface: Surface, mut bytes: &[u8]) {
@@ -64,11 +84,7 @@ impl Events {
             let end = memchr::memchr2(b'\r', b'\n', bytes).unwrap_or(bytes.len());
             let fragment = &bytes[..end];
             if !self.oversized_line {
-                if fits(&self.line, fragment) {
-                    append(&mut self.line, fragment, MAX_BUFFER_BYTES);
-                } else {
-                    self.oversized_line = true;
-                }
+                self.oversized_line = !self.trimmer.feed(&mut self.line, fragment);
             }
             if end == bytes.len() {
                 break;
@@ -77,6 +93,7 @@ impl Events {
             bytes = &bytes[end + 1..];
             self.line_ended(surface);
             self.line.clear();
+            self.trimmer = LongStringTrimmer::default();
             self.oversized_line = false;
         }
     }
@@ -129,6 +146,7 @@ impl Events {
         }
         if self.oversized_event {
             self.invalid_usage = true;
+            self.issue = Some(TOO_LARGE);
             return;
         }
         if !self.has_data {
@@ -149,6 +167,7 @@ impl Events {
                 }
                 match serde_json::from_slice::<Chunk>(&self.data) {
                     Ok(chunk) if chunk.error.is_none() => {
+                        let reported = chunk.usage.is_some();
                         self.chat = chunk.usage.and_then(|raw| {
                             usage(
                                 Surface::Chat,
@@ -158,6 +177,9 @@ impl Events {
                                 },
                             )
                         });
+                        if reported && self.chat.is_none() {
+                            self.issue = Some(INVALID_USAGE);
+                        }
                     }
                     Ok(_) => {
                         self.failed = true;
@@ -208,6 +230,7 @@ impl Events {
                     .response
                     .and_then(decode)
                     .and_then(|response| usage(surface, response));
+                self.issue = event.response.map(|r| unreported(r.get().as_bytes()));
             }
             (Surface::Transcriptions, Kind::TranscriptionDone) => {
                 self.done = true;
@@ -215,6 +238,7 @@ impl Events {
                     .usage
                     .and_then(decode::<TranscriptionUsage>)
                     .and_then(TranscriptionUsage::units);
+                self.issue = event.usage.map(|_| INVALID_USAGE);
             }
             (_, Kind::Error) => self.done = true,
             _ => {}

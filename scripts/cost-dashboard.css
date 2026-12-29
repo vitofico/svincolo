@@ -15,6 +15,7 @@
   --warning: light-dark(#94420d, #f6b780);
   --warning-bg: light-dark(#fff1cd, #452e16);
   --warning-ink: light-dark(#553509, #ffdb9a);
+  --error: light-dark(#9e3730, #f2a297);
   font: 15px/1.5 Inter, "Segoe UI", system-ui, sans-serif;
   color: var(--ink);
   background: var(--paper);
@@ -84,7 +85,9 @@ main > section, main > dl, main > .panels, main > footer, main > aside { grid-co
 .title-row { display:contents; }
 .title-lockup { grid-row:1/3; grid-column:1; align-self:center; display:flex; align-items:center; justify-content:space-between; gap:.5rem; padding:24px clamp(.75rem,4vw,4rem) 24px 0; }
 .period-stamp {grid-row:1;grid-column:2;align-self:end;}
-main > .period { grid-row:2;grid-column:2;justify-self:end;margin:2px 0 0;font-size:.75rem; }
+main > .period { grid-row:2;grid-column:2;justify-self:end;max-width:24rem;margin:2px 0 0;font-size:.75rem;text-align:right; }
+main > .period.stale { grid-row:3;grid-column:1/-1;justify-self:start;max-width:none;margin:0 0 .7rem;text-align:left; }
+@media(min-width:701px){.period.stale ~ .title-row .period-stamp {grid-row:1/3;align-self:center;}}
 .legend-title {font-size:.72rem;color:var(--hero-legend-label, var(--muted));font-weight:580;margin-bottom:2px;}
 .models small {display:block;color:var(--muted);font-size:.75rem;font-weight:450;}
 .models .partial {color:var(--warning);}
@@ -197,15 +200,20 @@ footer span { font-weight:600; color:var(--ink); }
 .report-dates { grid-column:1/-1; display:flex; flex-wrap:wrap; align-items:end; gap:.65rem; margin:0 0 1rem; }
 .report-dates label { display:grid; gap:.2rem; font-size:.8rem; color:var(--muted); }
 .report-dates input,.report-dates button { font:inherit; padding:.45rem .7rem; border:1px solid var(--control); border-radius:6px; background:var(--surface); color:var(--ink); }
+.months { gap:.9rem; font-size:.86rem; }
+.months a { min-height:2.2rem; }
+.months [aria-current] { border-color:var(--accent); }
 .report-dates button { background:var(--accent); border-color:var(--accent); color:var(--accent-ink); cursor:pointer; }
+main > aside.blocked { border-color: var(--error); background: var(--surface); color: var(--error); font-weight: 620; }
 main > aside { margin: .7rem 0; padding: .6rem .8rem; border-left: 3px solid var(--warning); background: var(--warning-bg); color: var(--warning-ink); }
 @media(max-width:940px){.nav-inner{flex-wrap:wrap;align-items:center;gap:.5rem}.nav-inner nav{order:3;width:100%;padding-bottom:.4rem}}
 @media(max-width:540px){.nav-inner{padding-top:.6rem}.nav-actions{width:100%;align-items:end;justify-content:space-between;margin:0}.appearance label{display:grid;gap:2px}}
 [hidden] {display:none!important;}
 #app-filters {display:flex;flex-wrap:wrap;gap:.55rem;align-items:end;padding:0 1rem 1rem;color:var(--muted);font-size:.82rem;}
 #app-filters label {display:grid;min-width:0;gap:.2rem;flex:1 1 8rem;}
-#app-filters :is(input,select,button), #price-repairs textarea {font:inherit;min-width:0;max-width:100%;padding:.4rem;border:1px solid var(--control);border-radius:.4rem;background:var(--surface);color:var(--ink);}
-#app-filters button {cursor:pointer;}
+#app-filters :is(input,select,button), #price-repairs :is(textarea,button) {font:inherit;min-width:0;max-width:100%;padding:.4rem;border:1px solid var(--control);border-radius:.4rem;background:var(--surface);color:var(--ink);}
+#app-filters button, #price-repairs button {cursor:pointer;}
+#price-repairs button {margin:.5rem .5rem 0 0;}
 #app-filters output {width:100%;font-weight:620;color:var(--ink);}
 #app-filters small {font-size:.8rem;}
 #price-repairs {padding:1rem;margin-top:1rem;overflow-wrap:anywhere;}
@@ -214,4 +222,9 @@ main > aside { margin: .7rem 0; padding: .6rem .8rem; border-left: 3px solid var
 #price-repairs textarea {display:block;width:100%;font:13px/1.5 ui-monospace,monospace;}
 #price-repairs textarea:focus-visible {outline:2px solid var(--accent);}
 main>.period {overflow-wrap:anywhere;}
-@media(max-width:700px){main>.period {grid-row:3;grid-column:1/-1;font-size:.8rem;}}
+@media(max-width:700px){main>.period {grid-row:3;grid-column:1/-1;max-width:none;font-size:.8rem;text-align:left;}}
+/* iOS zooms the page when a smaller field gets the focus. */
+@media(pointer:coarse){
+  .report-dates :is(input,button), #app-filters :is(input,select,button), #price-repairs button, .appearance select {font-size:16px;min-height:44px;}
+  .months a {min-height:44px;}
+}

@@ -4,7 +4,7 @@ use std::{
     io,
     path::PathBuf,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering::Relaxed},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -14,7 +14,6 @@ use axum::{
     extract::Request,
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
-    serve::Listener,
 };
 use futures_util::StreamExt;
 use hyper::{server::conn::http1, service::service_fn};
@@ -31,7 +30,7 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use uuid::Uuid;
 
 use crate::{
-    client_socket::ClientSocket,
+    client_socket::{ClientSocket, ClientStream, WRITE_STALL},
     config::{Caller, Config, FileInputs, Locality, OverLimit, Priority, Route, Surface},
     managed,
     model::{Model, ModelError, read_model, read_model_prefix},
@@ -39,6 +38,7 @@ use crate::{
     queue::{self, CallerLimit, Dispatch, Limit, Slots, Wait},
     rate::{AttemptBudget, Rate},
     state::{self, Admission, Capacity, ReloadSignal, Reservation, Snapshot},
+    telemetry::{CONNECTIONS, CONNECTIONS_REFUSED, Throttle},
     upstream,
     usage_log::{ManagedUsageEvent, NativeUsageEvent, UsageIdentity},
 };
@@ -57,6 +57,8 @@ struct App {
     queue_bytes: Arc<Capacity>,
     observation_budget: Arc<Capacity>,
     draining: watch::Sender<bool>,
+    /// Ends every connection and job that is still running.
+    cut: CancellationToken,
 }
 
 impl App {
@@ -72,6 +74,14 @@ impl App {
         let summary = serde_json::json!({"event":"shutdown","trigger":trigger,"active":self.active.used(),"queued":self.queued(),"elapsed_ms":start.elapsed().as_millis()});
         eprintln!("{summary}");
     }
+    /// Ends what is still running and keeps its usage records, which are
+    /// written when the requests are dropped.
+    async fn cut(&self, serving: Pin<&mut impl Future<Output = ()>>) {
+        const BOUND: Duration = Duration::from_millis(500);
+        self.cut.cancel();
+        let _ = tokio::time::timeout(BOUND, serving).await;
+        crate::output::flush(BOUND).await;
+    }
 }
 pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<(), String> {
     crate::output::start()?;
@@ -81,7 +91,16 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
         ShutdownSignals::new().map_err(|error| format!("signal setup failed: {error}"))?;
     let reload_signal =
         ReloadSignal::new().map_err(|error| format!("reload signal setup failed: {error}"))?;
-    let store = durable::Store::open(&config).await?;
+    // A database that is never reached must not keep the process from ending.
+    let store = tokio::select! {
+        opened = tokio::time::timeout(DATABASE_TIMEOUT, durable::Store::open(&config)) => {
+            opened.map_err(|_| "durable database did not answer within 10 seconds")??
+        },
+        () = signals.recv() => {
+            eprintln!("svincolo: stopped before the durable database was open");
+            return Ok(());
+        },
+    };
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|error| format!("bind failed: {error}"))?;
@@ -89,6 +108,7 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
         "svincolo: listening on {}",
         listener.local_addr().map_err(|error| error.to_string())?
     );
+    config.print_warnings();
     let mut admission = Admission::default();
     let cloud = CancellationToken::new();
     if config.local_only {
@@ -106,6 +126,7 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
         observation_budget: Arc::new(Capacity::default()),
         current: watch::Sender::new(admission.snapshot(config, cloud)),
         draining: watch::Sender::new(false),
+        cut: CancellationToken::new(),
     });
     let workers = app
         .store
@@ -118,10 +139,14 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
             while let Some(app) = handle.upgrade() {
                 crate::telemetry::metrics(
                     &path,
-                    app.active.used(),
-                    app.queued(),
-                    app.budget.used(),
-                    app.observation_budget.used(),
+                    &[
+                        ("active", app.active.used()),
+                        ("submissions", app.submissions.used()),
+                        ("queued", app.queued()),
+                        ("queued_bytes", app.queue_bytes.used()),
+                        ("buffered_bytes", app.budget.used()),
+                        ("observation_bytes", app.observation_budget.used()),
+                    ],
                     &durable::metrics(&app).await,
                 )
                 .await;
@@ -130,16 +155,25 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
         });
     }
     let (stop_accepting, stop) = oneshot::channel();
-    let mut server = std::pin::pin!(serve_connections(listener, Arc::clone(&app), stop));
+    let connections = serve_connections(listener, Arc::clone(&app), stop);
+    let mut server = std::pin::pin!(async {
+        connections.await;
+        if let Some(workers) = workers {
+            let _ = workers.await;
+        }
+    });
 
     tokio::select! {
         () = async {
             if let Some(store)=&app.store {store.disconnected().await}
             else {std::future::pending::<()>().await}
-        } => return Err("durable database session lost; restart required".into()),
+        } => {
+            app.cut(server).await;
+            return Err("durable database session lost; restart required".into());
+        },
         () = &mut server => return Ok(()),
         () = signals.recv() => {},
-        () = state::reload(path, Arc::new(inputs), admission, &app.current, reload_signal) => unreachable!(),
+        () = state::reload(path, Arc::new(inputs), admission, &app.current, app.store.is_some(), reload_signal) => unreachable!(),
     }
     let drain_started = Instant::now();
     app.draining.send_replace(true);
@@ -149,14 +183,22 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
     };
     tokio::select! {
         () = &mut server => return Ok(()),
-        () = signals.recv() => {app.shutdown("second_signal",drain_started);return Ok(())},
+        () = signals.recv() => {
+            app.shutdown("second_signal", drain_started);
+            app.cut(server).await;
+            return Ok(());
+        },
         () = tokio::time::sleep(Duration::from_secs(drain_delay)) => {},
     }
     let _ = stop_accepting.send(());
 
     let result = tokio::select! {
-        () = signals.recv() => {app.shutdown("second_signal",drain_started);return Ok(())},
-        result = tokio::time::timeout(Duration::from_secs(grace), async {server.await; if let Some(w)=workers {let _=w.await;} }) => result,
+        () = signals.recv() => {
+            app.shutdown("second_signal", drain_started);
+            app.cut(server).await;
+            return Ok(());
+        },
+        result = tokio::time::timeout(Duration::from_secs(grace), &mut server) => result,
     };
     match result {
         Ok(()) => {
@@ -174,41 +216,79 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
         Err(_) => {
             app.shutdown("grace_expired", drain_started);
             eprintln!("svincolo: shutdown grace period expired");
+            app.cut(server).await;
             Ok(())
         }
     }
 }
 
+const DATABASE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
-async fn serve_connections(
-    mut listener: TcpListener,
-    app: Arc<App>,
-    mut stop: oneshot::Receiver<()>,
-) {
+async fn accept(listener: &TcpListener, last_error: &mut Option<io::ErrorKind>) -> TcpStream {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                *last_error = None;
+                return stream;
+            }
+            // The client was gone before its connection was accepted.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                ) => {}
+            Err(error) => {
+                if last_error.replace(error.kind()) != Some(error.kind()) {
+                    eprintln!("svincolo: cannot accept connections: {error}");
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
+async fn serve_connections(listener: TcpListener, app: Arc<App>, mut stop: oneshot::Receiver<()>) {
     let shutdown = CancellationToken::new();
     let mut connections = JoinSet::new();
+    let mut last_error = None;
     loop {
+        CONNECTIONS.store(connections.len() as u64, Relaxed);
         tokio::select! {
             biased;
+            () = app.cut.cancelled() => break,
             _ = &mut stop => break,
             _ = connections.join_next(), if !connections.is_empty() => {},
-            (stream, _) = Listener::accept(&mut listener) => {
+            stream = accept(&listener, &mut last_error) => {
                 let limit = app.current.borrow().config.max_connections;
                 if connections.len() < limit {
                     connections.spawn(serve_connection(stream, Arc::clone(&app), shutdown.clone()));
+                } else {
+                    static LINES: Throttle = Throttle::new();
+                    CONNECTIONS_REFUSED.fetch_add(1, Relaxed);
+                    if LINES.pass(Instant::now()).is_some() {
+                        eprintln!("svincolo: refusing connections above server.max_connections = {limit}");
+                    }
                 }
             }
         }
     }
     drop(listener);
     shutdown.cancel();
-    while connections.join_next().await.is_some() {}
+    loop {
+        CONNECTIONS.store(connections.len() as u64, Relaxed);
+        tokio::select! {
+            ended = connections.join_next() => if ended.is_none() {break},
+            () = app.cut.cancelled() => return connections.shutdown().await,
+        }
+    }
 }
 
 async fn serve_connection(stream: TcpStream, app: Arc<App>, shutdown: CancellationToken) {
-    let stream = ClientSocket::new(stream);
-    let peer = stream.clone();
+    let peer = ClientSocket::new(stream);
+    let stream = ClientStream::new(peer.clone(), WRITE_STALL);
     let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
         let app = Arc::clone(&app);
         let peer = peer.clone();
@@ -276,6 +356,11 @@ async fn dispatch(
         return StatusCode::OK.into_response();
     }
     if request.method() == Method::GET && path == "/readyz" && !draining {
+        if app.store.as_ref().is_some_and(|store| store.unresponsive()) {
+            // Probes repeat, so this counts as refused without a log line.
+            crate::telemetry::rejected(durable::OFFLINE.code);
+            return Metadata::new().describe(durable::OFFLINE, None);
+        }
         return StatusCode::OK.into_response();
     }
     let started = Instant::now();
@@ -293,7 +378,7 @@ async fn dispatch(
         else {
             return meta.error(durable::AUTH);
         };
-        return store.get(&caller.name, &path[9..], false).await;
+        return store.get(&caller.name, &path[9..], false, &drain).await;
     }
     let (surface, discover) = match (request.method(), path) {
         (&Method::POST, "/v1/chat/completions") => (Surface::Chat, false),
@@ -362,6 +447,7 @@ async fn dispatch(
         };
         Some(caller)
     };
+    meta.caller = Some(caller.map_or("anonymous", |caller| caller.name.as_str()));
     if draining {
         return meta.error(DRAINING);
     }
@@ -539,15 +625,19 @@ async fn dispatch(
                 max_bytes: (config.max_buffered_bytes / 2)
                     .min(config.max_buffered_bytes - config.max_body_bytes),
                 resumed: None,
+                spent: Duration::ZERO,
             },
             slots,
             rate: AttemptBudget::new(
-                caller.map(|caller| {
-                    (
-                        &snapshot.callers[&caller.name].rate,
-                        rate(caller.requests_per_minute, caller.burst),
-                    )
-                }),
+                // A durable retry already paid the caller's token.
+                caller
+                    .filter(|_| job.is_none_or(|j| j.attempt == 1))
+                    .map(|caller| {
+                        (
+                            &snapshot.callers[&caller.name].rate,
+                            rate(caller.requests_per_minute, caller.burst),
+                        )
+                    }),
                 (
                     &upstream.rate,
                     rate(route.upstream.requests_per_minute, route.upstream.burst),
@@ -671,7 +761,11 @@ async fn dispatch(
     };
     let (route, decision) = match resolve(&model.name) {
         Ok(selected) => selected,
-        Err(fault) => return meta.error(fault),
+        Err(fault) => {
+            // Only a configured name gets as far as a permission check.
+            meta.denied = (fault.status == 403).then_some(model.name.as_str());
+            return meta.error(fault);
+        }
     };
     meta.route = Some((&model.name, route));
     if let Err(fault) = decision {
@@ -700,9 +794,7 @@ async fn dispatch(
     if *drain.borrow() {
         return meta.error(DRAINING);
     }
-    if app.store.is_none() && route.upstream.tokens_per_minute.is_some() {
-        return meta.error(durable::OFFLINE);
-    }
+    let settings = route.managed.as_ref().filter(|_| surface == Surface::Chat);
     if submitting {
         let wait_limit = route
             .upstream
@@ -712,6 +804,23 @@ async fn dispatch(
             Ok(p) => p,
             Err(f) => return meta.error(f),
         };
+        // Refuse what no worker could send before it takes a queue place. The
+        // worker prepares the request again, so a full budget only skips this.
+        if let Some(settings) = settings {
+            if let Err(fault) = retry_preference(headers) {
+                return meta.error(fault);
+            }
+            let working = app.budget.reserve(
+                managed::WORK_RESERVATION as usize,
+                config.max_buffered_bytes,
+            );
+            if working.is_some()
+                && let Err(error) = managed::prepare(&body, &route.upstream_model, settings)
+            {
+                let details = managed::error_details(&error);
+                return meta.error_with_details(error.into(), details);
+            }
+        }
         let submission = durable::Submission {
             parts: &parts,
             body: &body,
@@ -738,7 +847,7 @@ async fn dispatch(
         drop(body);
         drop(slots);
         return match receipt {
-            Ok((id, actor, asynchronous)) => store.get(&actor, &id, !asynchronous).await,
+            Ok((id, actor, asynchronous)) => store.get(&actor, &id, !asynchronous, &drain).await,
             Err(f) => meta.error(f),
         };
     }
@@ -755,7 +864,6 @@ async fn dispatch(
             };
         admission_for(route, slots, priority, wait_ms)
     };
-    let settings = route.managed.as_ref().filter(|_| surface == Surface::Chat);
     admission.wait.bytes =
         retained_bytes + settings.map_or(0, |_| managed::WORK_RESERVATION as usize);
     let mut working = None;
@@ -795,16 +903,9 @@ async fn dispatch(
     });
     let dispatch = async {
         if let Some(settings) = settings {
-            let no_retry = match single_header(headers, "x-svincolo-no-retry") {
-                Ok(None | Some(b"false")) => false,
-                Ok(Some(b"true")) => true,
-                _ => {
-                    return meta.error(Fault::local(
-                        415,
-                        "unsupported_content",
-                        "Invalid retry preference.",
-                    ));
-                }
+            let no_retry = match retry_preference(headers) {
+                Ok(no_retry) => no_retry,
+                Err(fault) => return meta.error(fault),
             };
             let Some(permit) = app.budget.reserve(
                 managed::WORK_RESERVATION as usize,
@@ -904,6 +1005,7 @@ async fn dispatch(
             "event": "destination",
             "stage": "response_head",
             "request_id": meta.id,
+            "dispatch_id": request_id,
             "caller": caller.map_or("anonymous", |caller| caller.name.as_str()),
             "route": model.name,
             "route_revision": route.revision,
@@ -914,8 +1016,10 @@ async fn dispatch(
             "structured_mode": meta.structured_mode,
             "attempts": meta.attempts,
             "status": response.status().as_u16(),
+            "error_code": response.extensions().get::<ErrorCode>().map(|code| code.0),
             "origin": headers["x-svincolo-origin"].to_str().expect("origin metadata"),
             "provider_reached": headers["x-svincolo-provider-reached"].to_str().expect("reach metadata"),
+            "queue_ms": admission.wait.spent.as_millis(),
             "duration_ms": started.elapsed().as_millis(),
         });
         crate::output::diagnostic(event);
@@ -936,6 +1040,7 @@ async fn dispatch(
             cloud_cancel: cloud.map(|token| Box::pin(token.clone().cancelled_owned())),
             completion: crate::telemetry::Completion::new(
                 meta.id,
+                request_id,
                 expected,
                 started,
                 meta.attempts > 0,
@@ -964,13 +1069,23 @@ fn outbound_body(
         Some(_) => return Err(BAD_MULTIPART),
         None => serde_json::to_string(target).expect("serializing a model string"),
     };
-    let len = body.len() - model.span.len() + replacement.len();
+    // A multipart name can have its length in the headers just before it.
+    let (start, replacement) = match &model.length {
+        Some(digits) => {
+            let headers = std::str::from_utf8(&body[digits.end..model.span.start])
+                .expect("validated part headers");
+            let length = replacement.len();
+            (digits.start, format!("{length}{headers}{replacement}"))
+        }
+        None => (model.span.start, replacement),
+    };
+    let len = body.len() - (model.span.end - start) + replacement.len();
     if len > limit {
         return Err(TOO_LARGE);
     }
     // Both slices retain the original buffer and its ingress budget reservation.
     let chunks = [
-        body.slice(..model.span.start),
+        body.slice(..start),
         Bytes::from(replacement),
         body.slice(model.span.end..),
     ];
@@ -1143,7 +1258,9 @@ impl http_body::Body for ActiveResponse {
                     self.completion.frame(b.len());
                 }
             }
-            Poll::Ready(Some(Err(_))) => self.completion.outcome = "read_error",
+            Poll::Ready(Some(Err(error))) => {
+                self.completion.outcome = upstream::interruption(error);
+            }
             Poll::Ready(None) => self.completion.outcome = "complete",
             Poll::Pending => {}
         }
@@ -1185,6 +1302,18 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a [u
         Err(())
     } else {
         Ok(first)
+    }
+}
+
+fn retry_preference(headers: &HeaderMap) -> Result<bool, Fault> {
+    match single_header(headers, "x-svincolo-no-retry") {
+        Ok(None | Some(b"false")) => Ok(false),
+        Ok(Some(b"true")) => Ok(true),
+        _ => Err(Fault::local(
+            415,
+            "unsupported_content",
+            "Invalid retry preference.",
+        )),
     }
 }
 
@@ -1435,6 +1564,7 @@ struct Fault {
     message: &'static str,
     reached: &'static str,
     retry_after: Option<u64>,
+    param: Option<&'static str>,
 }
 
 impl Fault {
@@ -1445,6 +1575,7 @@ impl Fault {
             message,
             reached: "false",
             retry_after: None,
+            param: None,
         }
     }
 }
@@ -1457,6 +1588,7 @@ impl From<upstream::Failure> for Fault {
             message: error.message,
             reached: error.reached,
             retry_after: error.retry_after,
+            param: None,
         }
     }
 }
@@ -1499,9 +1631,16 @@ const LOCAL_ONLY: Fault = Fault::local(
     "The router is restricted to local routes.",
 );
 
+/// The code of an error that the router wrote itself.
+#[derive(Clone, Copy)]
+struct ErrorCode(&'static str);
+
 struct Metadata<'a> {
     id: String,
+    caller: Option<&'a str>,
     route: Option<(&'a str, &'a Route)>,
+    /// A route this caller may not use. The response must not describe it.
+    denied: Option<&'a str>,
     attempts: u8,
     structured_mode: Option<&'static str>,
     dropped_params: String,
@@ -1511,7 +1650,9 @@ impl Metadata<'_> {
     fn new() -> Self {
         Self {
             id: Uuid::new_v4().to_string(),
+            caller: None,
             route: None,
+            denied: None,
             attempts: 0,
             structured_mode: None,
             dropped_params: String::new(),
@@ -1573,7 +1714,7 @@ impl Metadata<'_> {
     }
 
     fn error_with_details(&self, fault: Fault, details: Option<serde_json::Value>) -> Response {
-        crate::telemetry::rejected();
+        crate::telemetry::rejected(fault.code);
         if fault.status == 429 {
             let constraint = match (fault.code, fault.message) {
                 ("body_budget_exhausted", "Managed work exceeds the buffer budget.") => {
@@ -1581,13 +1722,61 @@ impl Metadata<'_> {
                 }
                 ("body_budget_exhausted", _) => "request_bytes",
                 ("queue_full", "The queued byte budget is exhausted.") => "queued_bytes",
+                ("queue_full", message) if message == durable::CALLER_FULL.message => {
+                    "caller_queue_slots"
+                }
                 ("queue_full", _) => "queue_slots",
                 ("server_busy", _) => "active_slots",
                 (other, _) => other,
             };
-            let event = serde_json::json!({"event":"admission_refused","request_id":self.id,"reason":fault.code,"constraint":constraint,"attempts":self.attempts});
+            let event = serde_json::json!({
+                "event": "admission_refused",
+                "request_id": self.id,
+                "caller": self.caller,
+                "route": self.route.map(|(name, _)| name),
+                "provider": self.route.map(|(_, route)| &route.upstream.provider),
+                "reason": fault.code,
+                "constraint": constraint,
+                "attempts": self.attempts,
+            });
             crate::output::diagnostic(event);
+        } else if self.attempts == 0 && fault.reached == "false" {
+            self.log_refusal(fault);
         }
+        self.describe(fault, details)
+    }
+
+    /// Later failures have a destination event. These would leave no trace.
+    fn log_refusal(&self, fault: Fault) {
+        static UNKNOWN_KEYS: Throttle = Throttle::new();
+        if !matches!(fault.status, 401 | 402 | 403 | 503) || fault.code == DRAINING.code {
+            return;
+        }
+        // Anyone can send a wrong key as often as they like.
+        let suppressed = if fault.status == 401 {
+            match UNKNOWN_KEYS.pass(Instant::now()) {
+                Some(suppressed) => suppressed,
+                None => return,
+            }
+        } else {
+            0
+        };
+        let mut event = serde_json::json!({
+            "event": "request_refused",
+            "request_id": self.id,
+            "status": fault.status,
+            "code": fault.code,
+            "caller": self.caller,
+            "route": self.route.map(|(name, _)| name).or(self.denied),
+        });
+        if fault.status == 401 {
+            event["suppressed"] = suppressed.into();
+        }
+        crate::output::diagnostic(event);
+    }
+
+    /// Writes the error without counting a refused request.
+    fn describe(&self, fault: Fault, details: Option<serde_json::Value>) -> Response {
         let kind = match fault.status {
             401 => "authentication_error",
             402 => "billing_error",
@@ -1607,7 +1796,7 @@ impl Metadata<'_> {
         };
         let mut body = serde_json::json!({
             "type": "error",
-            "error": { "type": kind, "code": code, "message": fault.message, "param": null },
+            "error": { "type": kind, "code": code, "message": fault.message, "param": fault.param },
             "request_id": self.id,
         });
         if let Some(serde_json::Value::Object(details)) = details {
@@ -1618,6 +1807,7 @@ impl Metadata<'_> {
         }
         let mut response = Response::new(Body::from(body.to_string()));
         *response.status_mut() = StatusCode::from_u16(fault.status).expect("valid fault status");
+        response.extensions_mut().insert(ErrorCode(fault.code));
         let headers = response.headers_mut();
         headers.insert(
             header::CONTENT_TYPE,

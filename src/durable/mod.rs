@@ -6,10 +6,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    error::Error as _,
+    ops::{Deref, DerefMut},
     sync::{Mutex, Weak},
 };
-use tokio::sync::{Notify, RwLock};
-use tokio_postgres::{Client, Error, NoTls, Row, Statement};
+use tokio::sync::{Notify, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use tokio_postgres::{Client, Config as Session, Error, NoTls, Row, Statement};
 
 mod result;
 mod worker;
@@ -22,15 +24,58 @@ pub(super) const AUTH: Fault = Fault::local(
 );
 pub(super) const OFFLINE: Fault =
     Fault::local(503, "queue_unavailable", "Durable queue unavailable.");
+const EXPIRED: Fault = Fault::local(429, "queue_timeout", "Queue deadline expired.");
 const INVALID: Fault = Fault::local(400, "invalid_job", "Invalid job parameters.");
+const BAD_KEY: Fault = Fault {
+    param: Some("Idempotency-Key"),
+    ..Fault::local(
+        400,
+        "invalid_job",
+        "Use one Idempotency-Key of 1 to 256 bytes.",
+    )
+};
+const NO_WAIT: Fault = Fault {
+    param: Some("x-svincolo-max-wait-ms"),
+    ..Fault::local(
+        400,
+        "invalid_job",
+        "x-svincolo-max-wait-ms must be positive in durable mode.",
+    )
+};
 const FULL: Fault = Fault::local(429, "queue_full", "Durable queue capacity exhausted.");
+pub(super) const CALLER_FULL: Fault = Fault::local(
+    429,
+    "queue_full",
+    "This caller's share of the durable queue is full.",
+);
+// The server cancels a statement at this age. Keep it in step with the
+// session setting. An operation that outlives it has lost the server.
+const STATEMENT_LIMIT: Duration = Duration::from_secs(10);
+
 pub(crate) struct Store {
     // Transactions take the write side. Single statements share the read side,
     // so they pipeline on the connection but can never join a transaction.
+    // Use shared() and exclusive() so that a hung operation is noticed.
     db: RwLock<Client>,
+    operations: Mutex<Vec<Weak<Instant>>>,
     sql: Statements,
     wake: Notify,
     progress: Mutex<HashMap<String, Weak<Notify>>>,
+}
+struct Operation<G> {
+    db: G,
+    _since: Arc<Instant>,
+}
+impl<G: Deref<Target = Client>> Deref for Operation<G> {
+    type Target = Client;
+    fn deref(&self) -> &Client {
+        &self.db
+    }
+}
+impl<G: DerefMut<Target = Client>> DerefMut for Operation<G> {
+    fn deref_mut(&mut self) -> &mut Client {
+        &mut self.db
+    }
 }
 // Every request runs these. Preparing them once saves a round trip and a plan.
 struct Statements {
@@ -52,7 +97,9 @@ impl Statements {
         Ok(Self {
             count: db
                 .prepare(
-                    "SELECT count(*),count(*) FILTER(WHERE actor=$2)
+                    "SELECT count(*),count(*) FILTER(WHERE actor=$2),
+             (SELECT ceil(extract(epoch FROM resume_at-now())*1000)::bigint
+              FROM sv_limits WHERE upstream=$1)
              FROM sv_jobs WHERE upstream=$1 AND state='queued' AND deadline>clock_timestamp()",
                 )
                 .await?,
@@ -84,8 +131,10 @@ impl Statements {
                 .await?,
             status: db
                 .prepare(
-                    "SELECT state,status,headers,attempts,worker=pg_backend_pid()
-             FROM sv_jobs WHERE id=$1 AND actor=$2",
+                    "SELECT state,status,headers,attempts,worker=pg_backend_pid(),
+             ceil(extract(epoch FROM greatest(ready,resume_at)-now()))::bigint,
+             EXISTS(SELECT FROM sv_chunks WHERE job=id)
+             FROM sv_jobs LEFT JOIN sv_limits USING(upstream) WHERE id=$1 AND actor=$2",
                 )
                 .await?,
             next: db
@@ -117,7 +166,7 @@ pub(super) struct Submission<'a> {
 }
 
 type Fields = Vec<(String, Vec<u8>)>;
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fallback: Option<(String, String)>,
@@ -125,6 +174,32 @@ struct Message {
     alternate: Option<String>,
     uri: String,
     headers: Fields,
+}
+
+impl Message {
+    // Routing choices are the operator's. They must not make an identical
+    // request look different after a mapping changes.
+    fn fingerprint(&self, body: &[u8]) -> Vec<u8> {
+        digest(
+            &Self {
+                fallback: None,
+                alternate: None,
+                ..self.clone()
+            }
+            .encode(),
+            body,
+        )
+    }
+    fn encode(&self) -> String {
+        serde_json::to_string(self).unwrap()
+    }
+}
+fn digest(request: &str, body: &[u8]) -> Vec<u8> {
+    Sha256::new()
+        .chain_update(request)
+        .chain_update(body)
+        .finalize()
+        .to_vec()
 }
 
 fn restore(fields: &Fields) -> Option<HeaderMap> {
@@ -160,6 +235,24 @@ fn estimate(body: &[u8]) -> i64 {
         .min(i64::MAX as u64) as i64
 }
 
+/// Settings that need the database, or that it needs. The database is opened
+/// once at startup, so a reload must fit what is there.
+pub(crate) fn check(cfg: &Config, database: bool) -> Result<(), String> {
+    let conflict = if database {
+        cfg.callers
+            .is_empty()
+            .then_some("durable queue requires authenticated callers")
+    } else if !cfg.chat_fallbacks.is_empty() {
+        Some("chat_fallbacks requires SVINCOLO_DATABASE_URL")
+    } else {
+        cfg.routes
+            .values()
+            .any(|r| r.upstream.tokens_per_minute.is_some())
+            .then_some("tokens_per_minute requires SVINCOLO_DATABASE_URL")
+    };
+    conflict.map_or(Ok(()), |reason| Err(reason.into()))
+}
+
 impl Store {
     /// Wakes readers of a job that this process is executing.
     fn progress(&self, id: &str) -> Arc<Notify> {
@@ -173,8 +266,50 @@ impl Store {
         notify
     }
 
+    async fn shared(&self) -> Operation<RwLockReadGuard<'_, Client>> {
+        let db = self.db.read().await;
+        Operation {
+            db,
+            _since: self.track(),
+        }
+    }
+
+    async fn exclusive(&self) -> Operation<RwLockWriteGuard<'_, Client>> {
+        let db = self.db.write().await;
+        Operation {
+            db,
+            _since: self.track(),
+        }
+    }
+
+    fn track(&self) -> Arc<Instant> {
+        let since = Arc::new(Instant::now());
+        let mut operations = self.operations.lock().unwrap();
+        operations.retain(|operation| operation.strong_count() > 0);
+        operations.push(Arc::downgrade(&since));
+        since
+    }
+
+    fn stalled(&self, limit: Duration) -> bool {
+        let operations = self.operations.lock().unwrap();
+        operations
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|since| since.elapsed() > limit)
+    }
+
+    pub(super) fn unresponsive(&self) -> bool {
+        self.stalled(STATEMENT_LIMIT)
+    }
+
+    /// Resolves when the session closed or the server stopped answering.
     pub(super) async fn disconnected(&self) {
-        while !self.db.read().await.is_closed() {
+        // Never wait for the lock here. A hung operation holds it.
+        while !self.db.try_read().is_ok_and(|db| db.is_closed()) {
+            if self.stalled(STATEMENT_LIMIT * 2) {
+                eprintln!("svincolo: durable database stopped answering");
+                return;
+            }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
@@ -185,7 +320,7 @@ impl Store {
         repair: bool,
     ) -> Result<(), upstream::Failure> {
         let result = async {
-            let mut db = self.db.write().await;
+            let mut db = self.exclusive().await;
             let tx = db.transaction().await?;
             tx.batch_execute("SELECT pg_advisory_xact_lock(861017)")
                 .await?;
@@ -196,15 +331,23 @@ impl Store {
         .await;
         match result {
             Ok(1) => Ok(()),
-            Ok(_) => Err(upstream::Failure {
+            Ok(_) if repair => Err(upstream::Failure {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 code: "durable_rate_limit",
                 message: "Shared upstream allowance exhausted.",
-                reached: if repair { "true" } else { "false" },
+                reached: "true",
+                retry_after: Some(1),
+            }),
+            // The claim already applied the shared rates to a first attempt.
+            Ok(_) => Err(upstream::Failure {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code: EXPIRED.code,
+                message: EXPIRED.message,
+                reached: "false",
                 retry_after: Some(1),
             }),
             Err(e) => {
-                db_fault(e);
+                log_fault("send", &e);
                 Err(upstream::Failure {
                     status: StatusCode::SERVICE_UNAVAILABLE,
                     code: "queue_unavailable",
@@ -217,40 +360,52 @@ impl Store {
     }
 
     pub(super) async fn open(cfg: &Config) -> Result<Option<Arc<Self>>, String> {
-        let Some(url) = std::env::var_os("SVINCOLO_DATABASE_URL") else {
-            if !cfg.chat_fallbacks.is_empty() {
-                return Err("chat_fallbacks requires SVINCOLO_DATABASE_URL".into());
-            }
-            if cfg
-                .routes
-                .values()
-                .any(|r| r.upstream.tokens_per_minute.is_some())
-            {
-                return Err("tokens_per_minute requires SVINCOLO_DATABASE_URL".into());
-            }
+        let url = std::env::var_os("SVINCOLO_DATABASE_URL");
+        check(cfg, url.is_some())?;
+        let Some(url) = url else {
             return Ok(None);
         };
-        if cfg.callers.is_empty() {
-            return Err("durable queue requires authenticated callers".into());
+        let failed = |what: &'static str| move |e: Error| format!("{what} ({})", cause(&e));
+        let mut session: Session = url
+            .to_str()
+            .ok_or("invalid database URL")?
+            .parse()
+            .map_err(failed("durable database connection failed"))?;
+        // Notice a host that vanished without closing the socket. Values from
+        // the connection string win. Two hours is the driver's idle default.
+        if session.get_tcp_user_timeout().is_none() {
+            session.tcp_user_timeout(STATEMENT_LIMIT);
         }
-        let (db, connection) =
-            tokio_postgres::connect(url.to_str().ok_or("invalid database URL")?, NoTls)
-                .await
-                .map_err(|_| "durable database connection failed")?;
+        if session.get_keepalives_idle() == Duration::from_secs(2 * 60 * 60) {
+            session.keepalives_idle(Duration::from_secs(10));
+        }
+        if session.get_keepalives_interval().is_none() {
+            session.keepalives_interval(Duration::from_secs(3));
+        }
+        if session.get_keepalives_retries().is_none() {
+            session.keepalives_retries(3);
+        }
+        let (db, connection) = session
+            .connect(NoTls)
+            .await
+            .map_err(failed("durable database connection failed"))?;
         tokio::spawn(async move {
-            let _ = connection.await;
+            if let Err(e) = connection.await {
+                log_fault("session", &e);
+            }
         });
         db.batch_execute("SET statement_timeout='10s'; SET synchronous_commit=on")
             .await
-            .map_err(|_| "queue session setup failed")?;
+            .map_err(failed("queue session setup failed"))?;
         db.batch_execute(include_str!("schema.sql"))
             .await
-            .map_err(|_| "durable schema setup failed")?;
+            .map_err(failed("durable schema setup failed"))?;
         let sql = Statements::prepare(&db)
             .await
-            .map_err(|_| "durable statement setup failed")?;
+            .map_err(failed("durable statement setup failed"))?;
         Ok(Some(Arc::new(Self {
             db: RwLock::new(db),
+            operations: Mutex::default(),
             sql,
             wake: Notify::new(),
             progress: Mutex::default(),
@@ -260,14 +415,17 @@ impl Store {
     pub(super) async fn submit(&self, s: Submission<'_>) -> Result<(String, String, bool), Fault> {
         let h = &s.parts.headers;
         let key = single_header(h, "idempotency-key")
-            .map_err(|_| INVALID)?
+            .map_err(|()| BAD_KEY)?
             .map(|value| {
                 if value.is_empty() || value.len() > 256 {
-                    return Err(INVALID);
+                    return Err(BAD_KEY);
                 }
                 Ok(Sha256::digest(value).to_vec())
             })
             .transpose()?;
+        if s.wait == 0 {
+            return Err(NO_WAIT);
+        }
         let mut headers: Fields = h
             .iter()
             .filter(|(k, _)| {
@@ -290,20 +448,16 @@ impl Store {
             "x-svincolo-expect-route-revision".into(),
             s.route.revision.as_bytes().to_vec(),
         ));
-        let request = serde_json::to_string(&Message {
+        let message = Message {
             fallback: s
                 .fallback
                 .map(|(name, rev)| (name.to_owned(), rev.to_owned())),
             alternate: s.alternate.map(str::to_owned),
             uri: s.parts.uri.path_and_query().ok_or(INVALID)?.to_string(),
             headers,
-        })
-        .map_err(|_| INVALID)?;
-        let fingerprint = Sha256::new()
-            .chain_update(request.as_bytes())
-            .chain_update(s.body)
-            .finalize()
-            .to_vec();
+        };
+        let request = message.encode();
+        let fingerprint = message.fingerprint(s.body);
         let u = &s.route.upstream;
         let c = s.caller;
         let actor = c.name.clone();
@@ -316,9 +470,9 @@ impl Store {
         let tpm = u.tokens_per_minute.map(|n| i64::from(n.get()));
         if tpm.is_some_and(|max| tokens > max) {
             return Err(Fault::local(
-                429,
+                413,
                 "token_limit",
-                "Request exceeds the token budget.",
+                "The estimated tokens of this request exceed the upstream's tokens_per_minute limit.",
             ));
         }
         let cap = u.max_concurrent.unwrap_or(s.max) as i32;
@@ -331,7 +485,8 @@ impl Store {
             0
         };
         let id = Uuid::new_v4().to_string();
-        let mut db = self.db.write().await;
+        let db_fault = db_fault("submit");
+        let mut db = self.exclusive().await;
         let tx = db.transaction().await.map_err(db_fault)?;
         tx.batch_execute("SELECT pg_advisory_xact_lock(861017)")
             .await
@@ -345,7 +500,10 @@ impl Store {
                 .await
                 .map_err(db_fault)?
         {
-            if row.get::<_, Vec<u8>>(1) != fingerprint {
+            // Releases up to 2026.12.8 included the routing choice. Accept
+            // that form until their retained jobs are gone.
+            let stored: Vec<u8> = row.get(1);
+            if stored != fingerprint && stored != digest(&request, s.body) {
                 return Err(Fault::local(
                     409,
                     "idempotency_conflict",
@@ -358,18 +516,29 @@ impl Store {
             .query_one(&self.sql.count, &[&u.name, &actor])
             .await
             .map_err(db_fault)?;
+        // The provider named a time past the deadline, so waiting cannot help.
+        // Jobs with a fallback are still accepted.
+        let cooldown = count.get::<_, Option<i64>>(2).unwrap_or(0).max(0) as u64;
+        if cooldown > s.wait && s.fallback.is_none() {
+            return Err(Fault {
+                retry_after: Some(cooldown.div_ceil(1000)),
+                ..Fault::local(
+                    429,
+                    "upstream_cooldown",
+                    "The provider asked for a pause longer than this job may wait.",
+                )
+            });
+        }
         let limit = if u.queue_limit == 0 {
             100
         } else {
             u.queue_limit
         } as i64;
-        if count.get::<_, i64>(0) >= limit
-            || count.get::<_, i64>(1) >= c.durable_queue_limit.map_or(limit, |n| i64::from(n.get()))
-        {
+        if count.get::<_, i64>(0) >= limit {
             return Err(FULL);
         }
-        if s.wait == 0 {
-            return Err(INVALID);
+        if count.get::<_, i64>(1) >= c.durable_queue_limit.map_or(limit, |n| i64::from(n.get())) {
+            return Err(CALLER_FULL);
         }
         tx.execute(
             &self.sql.submit,
@@ -399,7 +568,46 @@ impl Store {
         Ok((id, actor, asynchronous))
     }
 }
-fn db_fault(e: Error) -> Fault {
-    eprintln!("svincolo: durable operation failed ({:?})", e.code());
-    OFFLINE
+/// Names a failure without free server text, which can carry stored values.
+fn cause(e: &Error) -> String {
+    if let Some(code) = e.code() {
+        return format!("SQLSTATE {}", code.code());
+    }
+    // The driver's own messages are fixed labels.
+    match e.source().and_then(|e| e.downcast_ref::<io::Error>()) {
+        Some(io) => format!("{e}: {}", io.kind()),
+        None => e.to_string(),
+    }
+}
+fn log_fault(operation: &str, e: &Error) {
+    eprintln!("svincolo: durable {operation} failed ({})", cause(e));
+}
+fn db_fault(operation: &'static str) -> impl Fn(Error) -> Fault + Copy {
+    move |e| {
+        log_fault(operation, &e);
+        OFFLINE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_ignores_the_fallback_mapping() {
+        let plain = Message {
+            fallback: None,
+            alternate: None,
+            uri: "/v1/chat/completions".into(),
+            headers: vec![("accept".into(), b"*/*".to_vec())],
+        };
+        let mapped = Message {
+            fallback: Some(("reserve".into(), "revision".into())),
+            ..plain.clone()
+        };
+        assert_eq!(plain.fingerprint(b"{}"), mapped.fingerprint(b"{}"));
+        assert_ne!(plain.fingerprint(b"{}"), plain.fingerprint(b"[]"));
+        // Jobs stored by earlier releases without a fallback keep matching.
+        assert_eq!(plain.fingerprint(b"{}"), digest(&plain.encode(), b"{}"));
+    }
 }
