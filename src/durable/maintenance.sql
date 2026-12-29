@@ -7,5 +7,3 @@ UPDATE sv_jobs SET state='uncertain',finished=now(),payload=NULL,request=NULL
  SELECT FROM pg_stat_activity WHERE pid=worker AND backend_start=session_start);
 UPDATE sv_jobs SET state='expired',finished=now(),payload=NULL,request=NULL
  WHERE state='queued' AND deadline<=now();
-DELETE FROM sv_charges WHERE at<=now()-interval '1 minute';
-DELETE FROM sv_jobs WHERE finished<now()-interval '24 hours';

@@ -17,6 +17,20 @@
   them instead of waiting for the next poll. Streamed chunks no longer force a
   disk flush each. The completing commit still flushes the whole result, and a
   database crash before it leaves the job uncertain, as before. No schema change.
+- Short provider overloads (529, or 503 with Retry-After), failed connections
+  and this gateway's own rate limits now delay a durable job instead of failing
+  it. One throttling event halves shared concurrency once. Retries and provider
+  switches no longer use up the caller's request allowance.
+- Provider timeouts return the recorded 504 or 502 instead of 409
+  `outcome_unknown`. Interrupted jobs keep the 409. Clients that branch on 409
+  should also check `x-svincolo-provider-reached: unknown`.
+- Submissions are refused at once with 429 `upstream_cooldown` when the
+  provider's pause outlasts their deadline. Invalid idempotency keys and zero
+  waits name the header at fault.
+- `/readyz` returns 503 and the process exits when the database stops
+  answering. Database errors name the operation and cause. New gauges show the
+  oldest queued job, failures, completions and the shared throttle. No schema
+  or configuration change.
 
 ### Operator migration
 

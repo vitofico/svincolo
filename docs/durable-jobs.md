@@ -9,8 +9,8 @@ database failure.
 ## Operator setup
 
 Use a dedicated database and role with permission to create tables and indexes.
-Run all replicas with identical configuration and the same database role. Use
-a direct session or session pooling. Transaction pooling breaks worker ownership.
+Run all replicas with identical configuration and the same database role. Use a
+direct session or session pooling. Transaction pooling breaks worker ownership.
 Use a private Unix socket or an encrypted local proxy. This driver uses NoTls.
 For a local socket, set the connection string in the service environment.
 
@@ -20,14 +20,18 @@ svincolo serve --config svincolo.toml
 ```
 
 The gateway initializes the tables at startup. Configure a process supervisor to
-restart it if its database session closes. Enable durable storage and backups on
-the database. Restrict database access, encrypt volumes and backups, and budget
-space for a day of results. Job data includes prompts, uploads, query strings,
-selected headers and responses. Never place secrets in a query string. Caller
-authorization and upstream credentials are resolved separately. Submitted
+restart it if its database session closes. A database that stops answering turns
+`/readyz` to 503 after ten seconds and ends the process after twenty. TCP
+keepalives and `tcp_user_timeout` are set unless the connection string has its
+own. Startup and runtime errors name the operation with a SQLSTATE or an error
+class. The database log holds the full text. Enable durable storage and backups
+on the database. Restrict database access, encrypt volumes and backups, and
+budget space for a day of results. Job data includes prompts, uploads, query
+strings, selected headers and responses. Never place secrets in a query string.
+Caller authorization and upstream credentials are resolved separately. Submitted
 bodies are cleared on terminal transitions. Jobs, results and idempotency
-records are removed 24 hours after completion. Database logs and backups may
-retain data longer.
+records are removed in batches from 24 hours after completion. Database logs and
+backups may retain data longer.
 
 Give each application its own stable caller name and credentials. All tokens of
 one caller can read its jobs. Avoid reusing a name during retention.
@@ -50,26 +54,28 @@ durable_queue_limit = 20
 
 The durable queue accepts fully buffered requests. Existing upload and memory
 limits still apply before acceptance. A zero or omitted upstream queue limit
-selects 100 waiting jobs. The optional caller limit applies per upstream.
-A full queue returns 429. Both response modes wait for shared caller and
-upstream capacity. The in-memory `over_limit` and `max_wait_ms` settings do
-not control durable waiting. `durable_wait_ms` defaults to five minutes and
-allows 1 through 86400000 ms. A positive `x-svincolo-max-wait-ms` or
-`x-svincolo-timeout-ms` can shorten it. Downtime counts toward the deadline.
-Size this interval to cover expected restart times.
+selects 100 waiting jobs. The optional caller limit applies per upstream. A full
+queue returns 429 `queue_full`. The message and the `admission_refused` event
+tell whether the caller's share (`caller_queue_slots`) or the upstream limit
+(`queue_slots`) is exhausted. Both response modes wait for shared caller and
+upstream capacity. The in-memory `over_limit` and `max_wait_ms` settings do not
+control durable waiting. `durable_wait_ms` defaults to five minutes and allows 1
+through 86400000 ms. A positive `x-svincolo-max-wait-ms` or
+`x-svincolo-timeout-ms` can shorten it. Zero is refused with 400. Downtime
+counts toward the deadline. Size this interval to cover expected restart times.
 
-Interactive requests run first. Background work joins that priority after
-five seconds by default. Ties favor callers with fewer running jobs on the
-upstream, then older submissions. Each configured concurrency limit applies
-across replicas. Unset caps default to the server's max_in_flight. Per-process
-upload, burst and dispatch limits still apply. The shared scheduler applies
-rolling 60-second request and estimated token budgets. The token estimate uses
-one token per four request bytes rounded up plus the largest declared output
-limit times n. This approximation is especially coarse for binary uploads and
-requests without output limits. Each managed repair consumes another upstream
-allowance. Limits are recorded at submission. Workers recheck route revision,
-caller grants and locality before forwarding. Keep policies aligned during
-rollouts.
+Interactive requests run first. Background work joins that priority after five
+seconds by default. Ties favor callers with fewer running jobs on the upstream,
+then older submissions. Each configured concurrency limit applies across
+replicas. Unset caps default to the server's max_in_flight. Per-process upload,
+burst and dispatch limits still apply. The shared scheduler applies rolling
+60-second request and estimated token budgets. The token estimate uses one token
+per four request bytes rounded up plus the largest declared output limit times
+n. This approximation is especially coarse for binary uploads and requests
+without output limits. Each retry, provider switch or managed repair consumes
+another upstream allowance. The caller pays for one request per job. Limits are
+recorded at submission. Workers recheck route revision, caller grants and
+locality before forwarding. Keep policies aligned during rollouts.
 
 ## Submit and retrieve
 
@@ -84,7 +90,8 @@ curl -i "$GATEWAY/v1/chat/completions" \
 ```
 
 A pending job returns 202 with a JSON ID and a Location header. Poll the
-location with the same caller credentials. The status includes the attempt
+location with the same caller credentials. `Retry-After` gives the seconds until
+the job can start, at most 30. The status includes the attempt
 count, HTTP status when available and a result path.
 
 ```sh
@@ -111,22 +118,35 @@ Disconnecting after acceptance leaves work running.
 - Workers record dispatch before contacting the provider. A lost session before
   that step allows another worker to claim the job. A lost session after that
   step can leave an uncertain outcome. Check provider records before submitting
-  a new key. The result endpoint returns 409 for uncertain jobs.
-- Provider 429 responses halve shared concurrency down to one. Successful
-  completions after cooldown restore one slot each. Explicit throttling and
-  pre-dispatch 429/503 refusals can retry up to three times within the queue
-  deadline, with 1, 2 and 4 second delays extended by numeric Retry-After.
-  The first dispatch uses the job ID as its usage record ID. Later dispatches
+  a new key. The result endpoint returns 409 for interrupted jobs. After a
+  provider timeout or broken connection it returns the recorded gateway error,
+  such as 504 `upstream_timeout`, with `x-svincolo-provider-reached: unknown`.
+- Provider 429 responses halve shared concurrency down to one, once per
+  cooldown. Successful completions after cooldown restore one slot each.
+  Provider 529 responses, and 503 with a numeric Retry-After, pause the
+  upstream without halving it. All of these and a failure to connect can retry
+  up to three times within the queue deadline, with 1, 2 and 4 second delays
+  extended by numeric Retry-After. A job that starts on a fallback provider has
+  the same retries. A job switched there has none.
+- A 429 or 503 from this gateway's own limits, before anything was sent, puts
+  the job back in the queue until its deadline. It uses no retry or attempt.
+- When a provider asks for a pause that outlasts the job's deadline, a new
+  submission without a fallback returns 429 `upstream_cooldown` at once, with
+  the remaining seconds in Retry-After.
+- The first dispatch uses the job ID as its usage record ID. Later dispatches
   append the attempt number (for example `-2`) so each can be priced and
   reconciled independently. The public job ID stays the same.
-  Set `x-svincolo-no-retry: true` to disable these retries.
+  Set `x-svincolo-no-retry: true` to disable these retries and requeues.
 - Terminal states are completed, failed, expired and uncertain. An interrupted
   HTTP connection cannot survive a restart. Use the job ID or the original key.
 
 With `SVINCOLO_METRICS_FILE`, monitor the shared `svincolo_durable_queued`,
-`running`, `expired`, `uncertain` and `mean_wait_seconds` gauges under the same
-prefix per upstream. Counts and mean wait through the last claim cover retained
-jobs. Avoid summing identical database gauges from multiple replicas.
+`running`, `completed`, `failed`, `expired`, `uncertain`, `mean_wait_seconds`,
+`oldest_queued_seconds` and `cooldown_seconds` gauges under the same prefix per
+upstream. `capacity` shows the shared concurrency once a provider has asked for
+a pause. Alert on the oldest queued age to notice a stuck queue. Counts and mean
+wait through the last claim cover retained jobs. Avoid summing identical
+database gauges from multiple replicas.
 
 For the integration test, build with `cargo build --locked`, point
 `SVINCOLO_TEST_DATABASE_URL` at a disposable database, then run

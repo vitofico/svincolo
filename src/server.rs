@@ -276,6 +276,9 @@ async fn dispatch(
         return StatusCode::OK.into_response();
     }
     if request.method() == Method::GET && path == "/readyz" && !draining {
+        if app.store.as_ref().is_some_and(|store| store.unresponsive()) {
+            return Metadata::new().error(durable::OFFLINE);
+        }
         return StatusCode::OK.into_response();
     }
     let started = Instant::now();
@@ -542,12 +545,15 @@ async fn dispatch(
             },
             slots,
             rate: AttemptBudget::new(
-                caller.map(|caller| {
-                    (
-                        &snapshot.callers[&caller.name].rate,
-                        rate(caller.requests_per_minute, caller.burst),
-                    )
-                }),
+                // A durable retry already paid the caller's token.
+                caller
+                    .filter(|_| job.is_none_or(|j| j.attempt == 1))
+                    .map(|caller| {
+                        (
+                            &snapshot.callers[&caller.name].rate,
+                            rate(caller.requests_per_minute, caller.burst),
+                        )
+                    }),
                 (
                     &upstream.rate,
                     rate(route.upstream.requests_per_minute, route.upstream.burst),
@@ -1435,6 +1441,7 @@ struct Fault {
     message: &'static str,
     reached: &'static str,
     retry_after: Option<u64>,
+    param: Option<&'static str>,
 }
 
 impl Fault {
@@ -1445,6 +1452,7 @@ impl Fault {
             message,
             reached: "false",
             retry_after: None,
+            param: None,
         }
     }
 }
@@ -1457,6 +1465,7 @@ impl From<upstream::Failure> for Fault {
             message: error.message,
             reached: error.reached,
             retry_after: error.retry_after,
+            param: None,
         }
     }
 }
@@ -1581,6 +1590,9 @@ impl Metadata<'_> {
                 }
                 ("body_budget_exhausted", _) => "request_bytes",
                 ("queue_full", "The queued byte budget is exhausted.") => "queued_bytes",
+                ("queue_full", message) if message == durable::CALLER_FULL.message => {
+                    "caller_queue_slots"
+                }
                 ("queue_full", _) => "queue_slots",
                 ("server_busy", _) => "active_slots",
                 (other, _) => other,
@@ -1607,7 +1619,7 @@ impl Metadata<'_> {
         };
         let mut body = serde_json::json!({
             "type": "error",
-            "error": { "type": kind, "code": code, "message": fault.message, "param": null },
+            "error": { "type": kind, "code": code, "message": fault.message, "param": fault.param },
             "request_id": self.id,
         });
         if let Some(serde_json::Value::Object(details)) = details {

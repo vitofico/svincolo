@@ -238,8 +238,8 @@ uploads.
 
 Set `requests_per_minute` to a positive integer on a caller or upstream to
 add a token bucket. Its burst capacity is one minute's allowance. A caller
-uses one token per dispatched request. An upstream uses one per dispatch
-attempt, including managed repairs. A refusal before dispatch leaves both
+uses one token per dispatched request, also when a durable job is retried. An
+upstream uses one per dispatch attempt, including managed repairs. A refusal before dispatch leaves both
 buckets intact and returns 429 with the time to the next token in
 `Retry-After`. If an upstream rate limit stops a managed retry, the
 response still reports the attempts already sent. Balances carry over
