@@ -621,6 +621,39 @@ key_file = "{name}"
                             for n in range(2001))
         self.assertEqual(self.request(port, f"/v1/jobs/{old}/result")[1], expected)
 
+    def test_idle_workers_rarely_ask_and_miss_nothing(self):
+        config = self.config("requests_per_minute = 1")
+        port, process = self.launch(config)
+        self.assertEqual(self.post(port, "first")[0], 200)
+
+        def transactions():
+            return int(self.sql("SELECT xact_commit FROM pg_stat_database WHERE datname=current_database()"))
+        time.sleep(1.5)  # Sessions report their counts with a delay.
+        begin = transactions()
+        time.sleep(4)
+        self.assertLess(transactions() - begin, 45)
+
+        # The shared rate window moves on without any announcement. A new
+        # process has not spent its own allowance.
+        process.kill()
+        port, _ = self.launch(config)
+        self.sql(f"""UPDATE sv_charges SET at=clock_timestamp()-interval '57.6 seconds'
+            WHERE upstream='main{self.tag}'""")
+        begin = time.monotonic()
+        self.assertEqual(self.post(port, "second")[0], 200)
+        self.assertTrue(2 < time.monotonic() - begin < 3)
+
+        # Another replica queues a job without any announcement here.
+        self.sql(f"DELETE FROM sv_charges WHERE upstream='main{self.tag}'")
+        first = self.sql(f"SELECT id FROM sv_jobs WHERE upstream='main{self.tag}' LIMIT 1")
+        columns = "actor,fingerprint,upstream,model,promote,concurrency,actor_cap,tokens"
+        self.sql(f"""INSERT INTO sv_jobs(id,deadline,request,payload,{columns}) SELECT 'foreign-{self.tag}',
+            now()+interval '1 minute','{{}}','',{columns} FROM sv_jobs WHERE id='{first}'""")
+        begin = time.monotonic()
+        self.eventually(lambda: self.sql(
+            f"SELECT started IS NOT NULL FROM sv_jobs WHERE id='foreign-{self.tag}'") == "t")
+        self.assertLess(time.monotonic() - begin, 1.5)
+
     def test_unsendable_managed_requests_never_queue(self):
         port, _ = self.launch(self.config("max_concurrent = 1"))
         self.script = {"hold": [(200, 3, {})]}

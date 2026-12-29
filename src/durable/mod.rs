@@ -256,7 +256,7 @@ pub(crate) fn check(cfg: &Config, database: bool) -> Result<(), String> {
 }
 
 impl Store {
-    /// Wakes readers of a job that this process is executing.
+    /// Wakes readers of a job that this process changed.
     fn progress(&self, id: &str) -> Arc<Notify> {
         let mut jobs = self.progress.lock().unwrap();
         if let Some(notify) = jobs.get(id).and_then(Weak::upgrade) {

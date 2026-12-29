@@ -68,17 +68,19 @@ counts toward the deadline. Size this interval to cover expected restart times.
 
 Interactive requests run first. Background work joins that priority after five
 seconds by default. Ties favor callers with fewer running jobs on the upstream,
-then older submissions. Each configured concurrency limit applies across
-replicas. Unset caps default to the server's max_in_flight. Per-process upload,
-burst and dispatch limits still apply. The shared scheduler applies rolling
-60-second request and estimated token budgets. The token estimate uses one token
-per four request bytes rounded up plus the largest declared output limit times
-n. This approximation is especially coarse for binary uploads and requests
-without output limits. A request estimated above the whole minute's budget
-returns 413 `token_limit`. Each retry, provider switch or managed repair consumes
-another upstream allowance. The caller pays for one request per job. Limits are
-recorded at submission. Workers recheck route revision, caller grants and
-locality before forwarding. Keep policies aligned during rollouts.
+then older submissions. A replica starts its own submissions at once and looks
+once a second for jobs that others could not start. Each configured concurrency
+limit applies across replicas. Unset caps default to the server's
+max_in_flight. Per-process upload, burst and dispatch limits still apply. The
+shared scheduler applies rolling 60-second request and estimated token budgets.
+The token estimate uses one token per four request bytes rounded up plus the
+largest declared output limit times n. This approximation is especially coarse
+for binary uploads and requests without output limits. A request estimated
+above the whole minute's budget returns 413 `token_limit`. Each retry, provider
+switch or managed repair consumes another upstream allowance. The caller pays
+for one request per job. Limits are recorded at submission. Workers recheck
+route revision, caller grants and locality before forwarding. Keep policies
+aligned during rollouts.
 
 ## Submit and retrieve
 

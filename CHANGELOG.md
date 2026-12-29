@@ -48,7 +48,10 @@
   store the pieces of up to 25 ms together. The first piece is still sent at
   once, and only the 64 MiB limit remains. Results stored by earlier releases
   replay unchanged, and those releases can read new ones.
-- Fetching a stored result again takes one query per 256 chunks or 256 KiB.
+- An idle replica looks for jobs once a second instead of ten times, and
+  callers waiting in a queue cost about a tenth of the queries. Jobs of other
+  replicas can start up to a second later. Fetching a stored result again takes
+  one query per 256 chunks or 256 KiB.
 
 ### Managed chat, usage records and connections
 

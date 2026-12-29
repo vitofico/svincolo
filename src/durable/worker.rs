@@ -9,10 +9,18 @@ use tokio_postgres::SimpleQueryMessage;
 /// The job that each running task owns.
 type Executing = HashMap<task::Id, String>;
 
+/// The longest wait before looking for jobs and slots of other replicas.
+const CLAIM_PAUSE: Duration = Duration::from_secs(1);
 /// How often a stream may store what arrived, and the size that never waits.
 const STORE_INTERVAL: Duration = Duration::from_millis(25);
 const STORE_BYTES: usize = 64 * 1024;
 const MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
+
+enum Claim {
+    Job(Row),
+    /// No job can become ready in this time without an announcement here.
+    Idle(Duration),
+}
 
 pub(in crate::server) async fn run(app: Arc<App>) {
     let mut tasks = JoinSet::new();
@@ -33,16 +41,19 @@ async fn work(app: &Arc<App>, tasks: &mut JoinSet<()>) {
     let mut drain = app.draining.subscribe();
     while !*drain.borrow() {
         let max = app.current.borrow().config.max_in_flight;
-        if tasks.len() < max && app.active.used() < max && Instant::now() >= claim_at {
+        let room = tasks.len() < max && app.active.used() < max;
+        if room && Instant::now() >= claim_at {
             match claim(store).await {
-                Ok(row) => {
+                Ok(Claim::Job(row)) => {
                     claims.clear();
-                    if let Some(row) = row {
-                        let id = row.get("id");
-                        let task = tasks.spawn(execute(app.clone(), row));
-                        executing.insert(task.id(), id);
-                        continue;
-                    }
+                    let id = row.get("id");
+                    let task = tasks.spawn(execute(app.clone(), row));
+                    executing.insert(task.id(), id);
+                    continue;
+                }
+                Ok(Claim::Idle(pause)) => {
+                    claims.clear();
+                    claim_at = Instant::now() + pause;
                 }
                 Err(e) => {
                     claim_at = Instant::now() + claims.record(&e);
@@ -52,22 +63,45 @@ async fn work(app: &Arc<App>, tasks: &mut JoinSet<()>) {
                 }
             }
         }
-        tokio::select! {
+        // Without room only a finished task can help, and it ends the wait.
+        let next = if room {
+            claim_at
+        } else {
+            Instant::now() + CLAIM_PAUSE
+        };
+        let ready = tokio::select! {
             _ = drain.changed() => break,
             _ = maintenance.tick() => match maintain(store, &executing).await {
-                Ok(()) => recovery.clear(),
-                Err(e) => {recovery.record(&e);},
+                Ok(moved) => {
+                    recovery.clear();
+                    moved
+                },
+                Err(e) => {
+                    recovery.record(&e);
+                    false
+                },
             },
             _ = retention.tick() => match retire(store).await {
                 Ok(more) => {
                     cleanup.clear();
                     if more {retention.reset_immediately();}
+                    false
                 },
-                Err(e) => {cleanup.record(&e);},
+                Err(e) => {
+                    cleanup.record(&e);
+                    false
+                },
             },
-            Some(ended) = tasks.join_next_with_id() => settle(&mut executing, ended),
-            _ = store.wake.notified() => {},
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {},
+            Some(ended) = tasks.join_next_with_id() => {
+                settle(&mut executing, ended);
+                true
+            },
+            () = store.wake.notified() => true,
+            () = tokio::time::sleep_until(next.into()) => false,
+        };
+        // A failing claim keeps its own pace.
+        if ready && claims.count == 0 {
+            claim_at = Instant::now();
         }
     }
     while let Some(ended) = tasks.join_next_with_id().await {
@@ -147,8 +181,10 @@ async fn retire(store: &Store) -> Result<bool, Error> {
     Ok(removed == BATCH as u64)
 }
 
-/// Moves jobs whose worker or deadline is gone, and names each of them.
-async fn maintain(store: &Store, executing: &Executing) -> Result<(), Error> {
+/// Moves jobs whose worker or deadline is gone, and names each of them. Tells
+/// whether any moved, since that can free a slot or requeue a job.
+async fn maintain(store: &Store, executing: &Executing) -> Result<bool, Error> {
+    let mut moved = false;
     let db = store.shared().await;
     for message in db.simple_query(include_str!("maintenance.sql")).await? {
         if let SimpleQueryMessage::Row(row) = message {
@@ -160,18 +196,21 @@ async fn maintain(store: &Store, executing: &Executing) -> Result<(), Error> {
                 field("upstream"),
                 json!({}),
             );
+            store.progress(field("id")).notify_waiters();
+            moved = true;
         }
     }
     drop(db);
-    abandon(store, executing).await
+    Ok(abandon(store, executing).await? || moved)
 }
 
 /// Ends jobs left running by a task that panicked or could not record an
 /// outcome. They would hold a shared slot until a restart.
-async fn abandon(store: &Store, executing: &Executing) -> Result<(), Error> {
+async fn abandon(store: &Store, executing: &Executing) -> Result<bool, Error> {
     let executing: Vec<&str> = executing.values().map(String::as_str).collect();
     let db = store.shared().await;
-    for row in db.query(include_str!("abandon.sql"), &[&executing]).await? {
+    let rows = db.query(include_str!("abandon.sql"), &[&executing]).await?;
+    for row in &rows {
         let id = row.get("id");
         log_job(
             "job_uncertain",
@@ -182,7 +221,7 @@ async fn abandon(store: &Store, executing: &Executing) -> Result<(), Error> {
         );
         store.progress(id).notify_waiters();
     }
-    Ok(())
+    Ok(!rows.is_empty())
 }
 
 fn log_job(event: &str, id: &str, actor: &str, upstream: &str, details: Value) {
@@ -201,16 +240,19 @@ async fn execute(app: Arc<App>, row: Row) {
     }
 }
 
-async fn claim(store: &Store) -> Result<Option<Row>, Error> {
+async fn claim(store: &Store) -> Result<Claim, Error> {
     let mut db = store.exclusive().await;
     let tx = db.transaction().await?;
     // Losing a claim in a database crash requeues an unsent job. The send
     // fence commits durably before any provider call and flushes this too.
     tx.batch_execute("SELECT pg_advisory_xact_lock(861017); SET LOCAL synchronous_commit=off")
         .await?;
-    let row = tx.query_opt(&store.sql.claim, &[]).await?;
+    let row = tx.query_one(&store.sql.claim, &[]).await?;
     tx.commit().await?;
-    Ok(row)
+    Ok(match row.get::<_, Option<i64>>("pause_ms") {
+        Some(ms) => Claim::Idle(Duration::from_millis(ms as u64).min(CLAIM_PAUSE)),
+        None => Claim::Job(row),
+    })
 }
 
 fn rebuild(row: &Row, msg: &Message) -> Option<Request> {

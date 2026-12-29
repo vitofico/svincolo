@@ -25,5 +25,15 @@ WITH live AS MATERIALIZED (
  AND state='queued' AND deadline>clock_timestamp() AND ready<=clock_timestamp()
  RETURNING *
 )
+-- Without a claim, tell when a delay, a cooldown or a rate window ends next.
+-- Slots and submissions of this process wake the worker. Others wait a second.
 SELECT id,actor,model,request,payload,upstream,attempts,concurrency,
- (extract(epoch from statement_timestamp()-created)*1000)::bigint AS elapsed_ms FROM claimed
+ (extract(epoch from statement_timestamp()-created)*1000)::bigint AS elapsed_ms,
+ CASE WHEN id IS NULL THEN least(1000,ceil(1000*extract(epoch FROM (
+  SELECT min(at) FROM (
+   SELECT greatest(ready,resume_at) FROM sv_jobs LEFT JOIN sv_limits USING(upstream) WHERE state='queued'
+   UNION ALL SELECT at+interval '1 minute' FROM sv_charges
+   WHERE EXISTS(SELECT FROM sv_jobs WHERE state='queued')
+  ) change(at) WHERE at>statement_timestamp()
+ )-statement_timestamp())))::bigint END AS pause_ms
+FROM (SELECT) one LEFT JOIN claimed ON true
