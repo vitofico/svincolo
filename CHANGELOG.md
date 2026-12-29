@@ -70,6 +70,8 @@
   streams no longer exhaust the observation memory. This too can make spending
   count toward caps that was unknown before.
 - Requests cut by a shutdown keep their usage records.
+- Streamed pieces leave without waiting for the client's acknowledgement, which
+  could hold one back for about 40 ms.
 - A background request keeps its age when it queues again after its upload. A
   spending snapshot up to five seconds ahead of the router's clock is accepted.
 

@@ -32,6 +32,9 @@ impl ClientSocket {
     pub fn new(stream: TcpStream) -> Self {
         // Notice a peer that vanished without closing the connection.
         let _ = SockRef::from(&stream).set_tcp_keepalive(&KEEPALIVE);
+        // Send each streamed piece at once, even while the client has yet to
+        // acknowledge the last one.
+        let _ = stream.set_nodelay(true);
         Self(Arc::new(stream))
     }
 
@@ -176,6 +179,8 @@ mod tests {
             .unwrap();
         let (stream, _) = listener.accept().await.unwrap();
         let socket = ClientSocket::new(stream);
+        // Streamed pieces must not wait for the client's acknowledgements.
+        assert!(socket.0.nodelay().unwrap());
         let payload = [42; 512];
         peer.write_all(&payload).await.unwrap();
         assert!(
