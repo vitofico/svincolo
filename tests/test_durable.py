@@ -55,8 +55,8 @@ class Gateway(unittest.TestCase):
         self.addCleanup(errors.close)
         process = subprocess.Popen(
             command(path), stdout=output, stderr=errors,
-            env=dict(os.environ, SVINCOLO_DATABASE_URL=DATABASE,
-                     SVINCOLO_METRICS_FILE=str(self.root / "metrics"), **env))
+            env={**os.environ, "SVINCOLO_DATABASE_URL": DATABASE,
+                 "SVINCOLO_METRICS_FILE": str(self.root / "metrics"), **env})
         self.addCleanup(process.wait)
         self.addCleanup(process.kill)
         for _ in range(100):
@@ -569,14 +569,21 @@ key_file = "{name}"
             if '"queue_full"' in line]) == 2 and rows)
         self.assertEqual(refused, ["caller_queue_slots", "queue_slots"])
 
-        def gauge(name):
-            for line in (self.root / "metrics").read_text().splitlines():
-                if line.startswith(f"svincolo_durable_{name}{{") and "main" + self.tag in line:
-                    return float(line.split()[-1])
-        self.eventually(lambda: (gauge("oldest_queued_seconds") or 0) > 1)
-        self.eventually(lambda: gauge("completed") == 4, 10)
-        self.assertEqual((gauge("failed"), gauge("oldest_queued_seconds")), (1, 0))
-        self.assertIsNone(gauge("capacity"))
+        def gauges():
+            """The shared gauges as a gateway that just started reports them."""
+            path = self.root / uuid.uuid4().hex
+            _, observer = self.launch(self.config(), SVINCOLO_METRICS_FILE=str(path))
+            lines = self.eventually(lambda: path.exists() and path.read_text()).splitlines()
+            observer.kill()
+            return {line.split("{")[0].removeprefix("svincolo_durable_"): float(line.split()[-1])
+                    for line in lines if line.startswith("svincolo_durable_") and "main" + self.tag in line}
+        time.sleep(1.1)
+        self.assertGreater(gauges()["oldest_queued_seconds"], 1)
+        self.eventually(lambda: self.sql(
+            f"SELECT count(*) FROM sv_jobs WHERE state='completed' AND upstream='main{self.tag}'") == "4", 10)
+        idle = gauges()
+        self.assertEqual((idle["completed"], idle["failed"], idle["oldest_queued_seconds"]), (4, 1, 0))
+        self.assertNotIn("capacity", idle)
 
         # A pollable delay, then a pause that outlasts every deadline.
         self.script = {"later": [(429, 0, {"Retry-After": "20"})]}
@@ -585,7 +592,9 @@ key_file = "{name}"
         delay = self.eventually(lambda: int(
             self.request(port, location)[2]["Retry-After"]) > 1 and self.request(port, location))
         self.assertIn(int(delay[2]["Retry-After"]), range(15, 21))
-        self.eventually(lambda: (gauge("cooldown_seconds") or 0) > 10 and gauge("capacity") == 1)
+        paused = gauges()
+        self.assertGreater(paused["cooldown_seconds"], 10)
+        self.assertEqual(paused["capacity"], 1)
         begin = time.monotonic()
         refused = self.post(port, "impossible", "bob", **{"x-svincolo-max-wait-ms": "5000"})
         self.assertEqual(self.code(refused), (429, "upstream_cooldown"))

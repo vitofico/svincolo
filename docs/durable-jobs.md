@@ -163,7 +163,8 @@ With `SVINCOLO_METRICS_FILE`, monitor the shared `svincolo_durable_queued`,
 `oldest_queued_seconds` and `cooldown_seconds` gauges under the same prefix per
 upstream. `capacity` shows the shared concurrency once a provider has asked for
 a pause. Alert on the oldest queued age to notice a stuck queue. Counts and mean
-wait through the last claim cover retained jobs. Avoid summing identical
+wait through the last claim cover retained jobs. These gauges are read every 15
+seconds, the rest of the file every second. Avoid summing identical
 database gauges from multiple replicas.
 
 For the integration test, build with `cargo build --locked`, point

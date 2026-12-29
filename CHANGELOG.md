@@ -52,6 +52,8 @@
   callers waiting in a queue cost about a tenth of the queries. Jobs of other
   replicas can start up to a second later. Fetching a stored result again takes
   one query per 256 chunks or 256 KiB.
+- The `svincolo_durable_*` gauges are refreshed every 15 seconds. The other
+  metrics still change every second.
 
 ### Managed chat, usage records and connections
 

@@ -136,7 +136,21 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
         let handle = Arc::downgrade(&app);
         tokio::spawn(async move {
             let path = PathBuf::from(path);
+            let mut durable = String::new();
+            let mut refresh_at = Instant::now();
             while let Some(app) = handle.upgrade() {
+                // The query reads every retained job, so its result is kept.
+                if let Some(store) = &app.store
+                    && Instant::now() >= refresh_at
+                {
+                    durable = match durable::metrics(store).await {
+                        Some(gauges) => {
+                            refresh_at = Instant::now() + DURABLE_GAUGES;
+                            gauges
+                        }
+                        None => "svincolo_durable_up 0\n".into(),
+                    };
+                }
                 crate::telemetry::metrics(
                     &path,
                     &[
@@ -147,7 +161,7 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
                         ("buffered_bytes", app.budget.used()),
                         ("observation_bytes", app.observation_budget.used()),
                     ],
-                    &durable::metrics(&app).await,
+                    &durable,
                 )
                 .await;
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -224,6 +238,7 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
 
 const DATABASE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const DURABLE_GAUGES: Duration = Duration::from_secs(15);
 
 async fn accept(listener: &TcpListener, last_error: &mut Option<io::ErrorKind>) -> TcpStream {
     loop {

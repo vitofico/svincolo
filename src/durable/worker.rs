@@ -474,14 +474,10 @@ async fn perform(app: &Arc<App>, store: &Store, row: Row) -> Result<(), Error> {
     Ok(())
 }
 
-pub(in crate::server) async fn metrics(app: &App) -> String {
-    let Some(store) = &app.store else {
-        return String::new();
-    };
+/// The shared gauges, or nothing when the database cannot tell.
+pub(in crate::server) async fn metrics(store: &Store) -> Option<String> {
     let db = store.shared().await;
-    let Ok(rows) = db.query(include_str!("metrics.sql"), &[]).await else {
-        return "svincolo_durable_up 0\n".into();
-    };
+    let rows = db.query(include_str!("metrics.sql"), &[]).await.ok()?;
     let mut out = "svincolo_durable_up 1\n".to_owned();
     for row in rows {
         let name: &str = row.get(0);
@@ -517,7 +513,7 @@ pub(in crate::server) async fn metrics(app: &App) -> String {
             ));
         }
     }
-    out
+    Some(out)
 }
 
 // Reuse the job, deadline and idempotency fingerprint. Claim and charge the
