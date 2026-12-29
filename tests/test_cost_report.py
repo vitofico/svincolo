@@ -318,7 +318,54 @@ class CostReportTest(unittest.TestCase):
         self.assertIn("since 2026-11-01",page.stdout)
         self.assertIn("2 requests with pricing gaps",page.stdout)
         self.assertEqual(page.stdout.count('Rate template for model'),1)
+        template=re.search(r'<textarea readonly rows="(\d+)">([^<]*)</textarea>',page.stdout)
+        assert template is not None
+        self.assertEqual(int(template[1]),len(template[2].splitlines()))
+        # The coverage figure and the navigation both lead to the templates.
+        self.assertEqual(page.stdout.count('href="#price-repairs"'),2)
+        self.assertNotIn('#price-repairs"',self.run_report(jsonl(usage("one",input_tokens=1)),html=True).stdout)
         self.assertIn('name="coverage"',page.stdout)
+
+    def test_displayed_costs_are_rounded_and_keep_the_exact_value(self):
+        import runpy
+        from fractions import Fraction
+        from types import SimpleNamespace
+        renderer=runpy.run_path(str(SCRIPT))
+        for exact,shown in [("0.5702172183","$0.5702"),("12.3456","$12.35"),("1234.005","$1,234.01"),("0.99996","$1.00"),
+                            ("0.0012345","$0.001235"),("0.00001","&lt;$0.0001")]:
+            text=renderer["usd"](SimpleNamespace(known_cost_usd=Fraction(exact)))
+            self.assertEqual(text,f'<span title="${exact}">{shown}</span>')
+        for exact,shown in [("0","$0.00"),("0.5","$0.50"),("0.0022","$0.0022"),("3","$3.00")]:
+            self.assertEqual(renderer["usd"](SimpleNamespace(known_cost_usd=Fraction(exact))),shown)
+
+    def test_repeated_price_keys_are_rejected(self):
+        table=self.prices.read_text()
+        self.prices.write_text('{"cloud": {}, ' + table[1:])
+        result=self.run_report()
+        self.assertEqual(result.returncode,2)
+        self.assertIn("duplicate key 'cloud'",result.stderr)
+
+    def test_preflight_does_not_require_rates_for_disabled_providers(self):
+        config=self.directory/"router.toml"
+        config.write_text('[[upstream]]\nname="other"\ndisabled=true\n[[route]]\nname="model"\n'
+                          'upstream="other"\nsurfaces={chat="raw"}\n')
+        for rejected,code in [("missing,future,incompatible",0),("disabled",1)]:
+            result=subprocess.run([sys.executable,SCRIPT,"--preflight",config,"--prices",self.prices,"--fail-on",rejected],
+                                  text=True,capture_output=True)
+            self.assertEqual(result.returncode,code,result.stderr)
+            self.assertEqual([row["status"] for row in json.loads(result.stdout)],["disabled"])
+
+    def test_links_to_this_and_last_month(self):
+        from datetime import date
+        import runpy
+        links=runpy.run_path(str(SCRIPT))["month_links"]
+        today=date(2027,1,15)
+        page=links(date(2027,1,1),today,today)
+        self.assertIn('<a href="./" aria-current="true">This month</a>',page)
+        self.assertIn('<a href="?start=2026-12-01&amp;end=2026-12-31">Last month</a>',page)
+        page=links("2026-12-01","2026-12-31",today)
+        self.assertIn('end=2026-12-31" aria-current="true">Last month</a>',page)
+        self.assertEqual(page.count("aria-current"),1)
 
     def test_live_slots_survive_header_restructure(self):
         from datetime import date, datetime, timezone
@@ -328,7 +375,8 @@ class CostReportTest(unittest.TestCase):
         self.assertEqual(report.returncode,0,report.stderr)
         page=renderer["render_live"](report.stdout.replace("</header>","</div>"),
             date(2026,11,1),date(2026,11,3),"Last refreshed",False,["<price>"],"/edit",
-            refreshed_at=datetime.fromtimestamp(NOVEMBER_1,timezone.utc))
+            refreshed_at=datetime.fromtimestamp(NOVEMBER_1,timezone.utc),blocked=["App <a> refused"])
+        self.assertLess(page.index('<aside class="blocked">App &lt;a&gt; refused'),page.index("<aside>&lt;price&gt;"))
         for value in ('value="2026-11-01"','value="2026-11-03"','&lt;price&gt;', 'data-snapshot="1793491200"', 'href="/edit"'):
             self.assertIn(value,page)
         self.assertNotIn("<!--live-",page)

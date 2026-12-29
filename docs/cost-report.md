@@ -216,6 +216,8 @@ where the rates came from and the ISO review date.
 
 Use the [versioned collector bundle](../deploy/cost-ui/README.md) with
 Python 3.11 or later. These equivalent commands run from a source checkout.
+The preflight reports routes of an upstream with `disabled = true` as
+`disabled`. Add that category to `--fail-on` to reject them as well.
 Keep a single writer per ledger. Import complete, unmodified router JSONL,
 including the current and previous file across a log rotation.
 
@@ -227,7 +229,8 @@ python3 deploy/cost-ui/collector.py prune --data-dir data --retain-days 90
 
 The prune command previews removals unless `--apply` is supplied. Export
 closed periods to your own retention store before pruning if later replay
-is needed. The current budget windows are protected. The importer sets
+is needed. The dashboard then shows a notice for dates before the last
+removal. The current budget windows are protected. The importer sets
 freshness from observed events, so repeatedly importing an idle or old file
 cannot keep hard caps available indefinitely. Prefer live collection for a
 low-traffic service with hard limits. Keep application token quotas in
@@ -265,6 +268,10 @@ within an active period, the expected states are as follows.
   provider totals, pending reservations, the UTC reset and Retry-After.
   Correct rate coverage or adjust the intended policy through the operator
   workflow. Avoid retrying every second.
+- **Invalid price table** keeps the last valid rates of the running collector
+  in use, so hard caps stay available. The dashboard and the collector log
+  name the faulty entry. After a restart with an invalid table there are no
+  rates, and hard caps refuse calls until the file is repaired.
 - **Incomplete collection** needs investigation even if the gateway still
   has a recent ledger. Exact duplicate IDs are harmless. Conflicting
   measurements require reconciliation against retained logs. Historical

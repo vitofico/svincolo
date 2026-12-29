@@ -43,6 +43,7 @@
   one no longer raises the rejection count.
 - Startup fails after ten seconds without an answer from the database and stops
   on SIGTERM. Reloads that need a database are rejected when it is not open.
+- The [OpenAPI document](docs/tools-openapi.json) describes asynchronous jobs.
 
 ### Managed chat, usage records and connections
 
@@ -107,6 +108,8 @@
 - Errors name the field and link to its card. The confirmation of a saved cap or
   key appears in its card. The review of a cap compares old and new values with
   the recorded usage and says until when new calls would be refused.
+- Budget cards show the amount reserved per call. Clearing the hard cap, which
+  also removes the reservation, asks for confirmation.
 - A double click no longer reports a conflict after a successful save. Error
   pages link back to the editor.
 - The log records old and new settings of saved aliases and caps, failures as
@@ -125,7 +128,19 @@
   snapshot age is shown once, in seconds, minutes, hours or days.
 - The dashboard cannot be framed by other sites, and links to external sites do
   not send its address. The dashboard and the editor close connections that are
-  silent for 30 seconds.
+  silent for 30 seconds. Both stop at once on SIGTERM.
+- An invalid price table no longer makes hard caps refuse calls. The running
+  collector keeps the last valid rates and shows the problem on the dashboard.
+  Repeated keys are now an error, because the second entry replaced the first.
+  Check your table before updating, since a restart needs a valid one.
+- The dashboard shows why a collection failed, that a hard cap refuses calls
+  and until when, and that records of the chosen dates were pruned.
+- Costs are rounded on the page. The exact value is in the tooltip and in the
+  TSV. New links select this month and last month, lead from the coverage
+  figure to the pricing gaps and copy a rate template.
+- `import-jsonl` and `prune` print the cause of a failure. The price preflight
+  reports routes on a disabled provider as `disabled` instead of `missing`.
+  `reconcile` and `what-if` name the log line they cannot read.
 
 ### Operator migration
 

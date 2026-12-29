@@ -30,8 +30,25 @@ class SpendingTest(unittest.TestCase):
             rule = saved["provider"]["model-provider"]
             self.assertEqual(rule, {"soft": 0, "hard": 2010000, "period": "day"})
             state = {"periods": {"day": {"provider": {"model-provider": 2010000}}}}
-            self.assertIn("hard cap", next(spend.alerts(saved, state)))
+            text, refused = next(spend.alerts(saved, state))
+            self.assertIn("hard cap", text)
+            self.assertTrue(refused)
             with self.assertRaises(ValueError):
                 spend.save(rev, "provider", "model-provider", "day", "", "")
             spend.save(spend.revision(saved), "provider", "model-provider", "day", "", "")
             self.assertEqual(spend.read("limits.json")["provider"], {})
+
+    def test_hard_caps_say_until_when_calls_are_refused(self):
+        window = {"app": {"quinio": 5_000_000}, "provider": {}, "app_tokens": {"quinio": 10}, "end": 1798761600}
+        state = {"periods": {"month": window}}
+
+        def alerts(**cap):
+            return list(spend.alerts({"app": {"quinio": {"period": "month", **cap}}, "provider": {}}, state))
+        until = "New calls are refused until 2027-01-01 00:00 UTC."
+        self.assertEqual(alerts(hard=5_000_000, token_hard=10),
+                         [("App quinio reached its month hard cap of $5. " + until, True),
+                          ("App quinio reached its month hard token cap of 10. " + until, True)])
+        self.assertEqual(alerts(soft=5_000_000), [("App quinio reached its month soft cap of $5.", False)])
+        self.assertIn("refused until this cap is raised", alerts(hard=0)[0][0])
+        del window["end"]
+        self.assertTrue(alerts(hard=1)[0][0].endswith(" New calls are refused."))

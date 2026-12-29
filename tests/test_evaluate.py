@@ -2,6 +2,8 @@
 import json
 from pathlib import Path
 import runpy
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -127,3 +129,19 @@ class OfflineChecks(unittest.TestCase):
             self.assertEqual(proposal["counts"], {"comparable": 1, "missing_route": 1,
                                                   "incompatible": 1, "unknown_usage": 1})
             self.assertEqual((proposal["baseline_usd"], proposal["proposed_usd"]), ("10", "20"))
+
+    def test_bad_log_rows_are_named_by_line(self):
+        event = dict(event="managed_chat_usage", timestamp_s=1796083200, caller="a", provider="p", upstream_model="m",
+                     request_id="1", attempts=1, known_attempts=1, input_tokens=1, cache_read_input_tokens=0,
+                     cache_creation_input_tokens=0, output_tokens=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            log, prices = Path(tmp) / "usage.jsonl", Path(tmp) / "prices"
+            prices.write_text("{}")
+            spec = json.dumps({"month": "2026-12", "prices": str(prices), "log": str(log), "invoice": []})
+            for row, reason in [("svincolo: listening on 127.0.0.1", "invalid JSON"),
+                                (json.dumps(dict(event, input_tokens=-1)), "input_tokens must be"),
+                                (json.dumps(dict(event, input_tokens=2)), "conflicting usage")]:
+                log.write_text(json.dumps(event) + "\n\n" + row + "\n")
+                result = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/evaluate.py"), "reconcile"], input=spec, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(f"reconcile: {log}:3: {reason}", result.stderr)

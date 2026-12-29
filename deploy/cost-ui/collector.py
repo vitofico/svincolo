@@ -10,6 +10,7 @@ import io
 from contextlib import closing, redirect_stdout
 from threading import BoundedSemaphore
 import os
+import signal
 import sqlite3
 import ssl
 import subprocess
@@ -55,6 +56,7 @@ COUNTS = (
     "timestamp_s", "attempts", "known_attempts", "input_tokens",
     "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens",
 )
+PRUNED = "pruned history"  # Kind and digest of the one row that marks deleted usage.
 UTC = timezone.utc
 
 
@@ -191,12 +193,13 @@ def coverage(db, start, end):
 
 
 def incomplete(problems):
-    return any(kind != "previous log unavailable" for kind in problems)
+    return any(kind not in ("previous log unavailable", PRUNED) for kind in problems)
 
 
 def warnings(problems):
-    return [f"Historical coverage uncertain · {n} earlier container logs unavailable."
-            if k == "previous log unavailable" else f"Incomplete usage · {k} ({n})."
+    texts = {"previous log unavailable": "Historical coverage uncertain · {} earlier container logs unavailable.",
+             PRUNED: "Records from these dates were pruned. The totals are incomplete."}
+    return [texts[k].format(n) if k in texts else f"Incomplete usage · {k} ({n})."
             for k, n in sorted(problems.items())]
 
 
@@ -440,7 +443,8 @@ RANGE_SLOTS = BoundedSemaphore(2)
 class Refresh:
     rendered: datetime = None
     complete: bool = False
-    notices: tuple = ()
+    notices: tuple = ()  # About the current month.
+    failures: tuple = ()  # About the collector, shown with every date range.
 
 
 class Dashboard(ThreadingHTTPServer):
@@ -496,7 +500,7 @@ class Handler(BaseHTTPRequestHandler):
         first = now.replace(day=1).date()
         last = now.date()
         shown = first, last
-        notices = list(refresh.notices)
+        notices = [*refresh.failures, *refresh.notices]
         if params:
             try:
                 if set(params) != {"start", "end"} or any(len(v) != 1 for v in params.values()):
@@ -519,7 +523,7 @@ class Handler(BaseHTTPRequestHandler):
                 with closing(sqlite3.connect(f"file:{DATA}/usage.sqlite3?mode=ro", uri=True)) as reader, tempfile.TemporaryFile(dir=REPORT.parent) as output:
                     render_to(reader, start, end, ["--dates", first.isoformat(), last.isoformat()], output)
                     output.seek(0)
-                    notices = warnings(coverage(reader, start, end))
+                    notices = [*refresh.failures, *warnings(coverage(reader, start, end))]
                     page = output.read().decode()
             except (OSError, sqlite3.Error, subprocess.SubprocessError) as error:
                 print(f"cost-ui: range report failed ({error_kind(error)})", file=sys.stderr, flush=True)
@@ -549,9 +553,11 @@ class Handler(BaseHTTPRequestHandler):
                 message = f"Last refreshed {clock}."
             else:
                 message = f"Collection is stale or incomplete. Snapshot refreshed {clock}."
+        blocked = []
         if os.environ.get("SVINCOLO_SPEND_DIR"):
             try:
-                notices.extend(spend.alerts(spend.read("limits.json"), spend.read("usage.json")))
+                for text, refused in spend.alerts(spend.read("limits.json"), spend.read("usage.json")):
+                    (blocked if refused else notices).append(text)
             except (ValueError, OSError, KeyError):
                 notices.append("Current budget status unavailable.")
         hashes = APPEARANCE_HASHES
@@ -561,7 +567,7 @@ class Handler(BaseHTTPRequestHandler):
             hashes = (digest, *hashes)
             page = renderer.render_live(page, *(shown if message else (None, None)),
                                         message, status != 200, notices, os.environ.get("ALIAS_EDITOR_URL"),
-                                        refreshed_at=refresh.rendered)
+                                        refreshed_at=refresh.rendered, blocked=blocked)
         except (OSError, ImportError, AttributeError):
             status = 503
         if problem:
@@ -606,16 +612,21 @@ def retention(db, now, days, apply):
     limit = int(cutoff.timestamp())
     result = dict(before=cutoff.isoformat(), applied=apply)
     with db:
-        for table, field in (("usage", "timestamp_s"), ("issues", "end_s")):
-            statement = f"FROM {table} WHERE {field} < ?"
+        for table, condition in (("usage", "timestamp_s < ?"), ("issues", f"end_s < ? AND digest != '{PRUNED}'")):
+            statement = f"FROM {table} WHERE {condition}"
             result[table], = db.execute("SELECT COUNT(*) " + statement, (limit,)).fetchone()
             if apply:
                 db.execute("DELETE " + statement, (limit,))
+        if apply and result["usage"]:
+            db.execute("""INSERT INTO issues VALUES (?, ?, 0, ?)
+                          ON CONFLICT(digest) DO UPDATE SET end_s = MAX(end_s, excluded.end_s)""",
+                       (PRUNED, PRUNED, limit))
     return result
 
 
 def list_issues(db):
-    rows = db.execute("SELECT digest, kind, start_s, end_s FROM issues WHERE end_s > 0 ORDER BY start_s, digest")
+    rows = db.execute("""SELECT digest, kind, start_s, end_s FROM issues
+                         WHERE end_s > 0 AND digest != ? ORDER BY start_s, digest""", (PRUNED,))
     def utc(stamp):
         return datetime.fromtimestamp(min(stamp, load_renderer(RENDERER).MAX_TIMESTAMP), UTC).isoformat()
     return [dict(digest=digest, kind=kind, start=utc(start), end=utc(end)) for digest, kind, start, end in rows]
@@ -697,7 +708,8 @@ def standalone():
             if not complete:
                 parser.exit(1)
     except (OSError, sqlite3.Error, OverflowError, ValueError) as error:
-        parser.exit(2, f"cost-ui: {error_kind(error)}\n")
+        # This runs on the operator's own terminal, so the full text can name paths and values.
+        parser.exit(2, f"cost-ui: {error}\n")
 
 
 def open_issues(db, now):
@@ -705,10 +717,62 @@ def open_issues(db, now):
     return coverage(db, first, now + timedelta(seconds=1))
 
 
+class Collector:
+    """The state that lasts between polls."""
+
+    def __init__(self, db, api, dashboard, pricing, budgeting):
+        self.db, self.api, self.dashboard = db, api, dashboard
+        self.pricing, self.budgeting = pricing, budgeting
+        self.cache = LiveUsage()
+        self.rates = self.loaded = None
+
+    def read_rates(self, now):
+        """Keep the last valid table, so that a typo does not make hard caps refuse every call."""
+        try:
+            self.rates, self.loaded = self.pricing.read_prices(PRICE_TABLE), now
+        except (OSError, ValueError) as error:
+            if self.rates is None:
+                raise
+            return (f"Price table unusable · {error_kind(error)}. "
+                    f"Using the rates loaded at {self.loaded:%Y-%m-%d %H:%M} UTC.")
+
+    def poll(self):
+        """Collect, publish and render once. Return the state for the log."""
+        try:
+            errors = collect(self.db, self.api)
+            failures = [f"Collection problem · {error}." for error in errors]
+            now = datetime.now(UTC)
+            problems = open_issues(self.db, now)
+            if incomplete(problems):
+                errors.append("invalid or conflicting usage")
+            outdated = self.read_rates(now)
+            if outdated:
+                failures.append(outdated)
+            if self.budgeting and not errors:
+                changed = publish_usage(self.db, now, self.pricing, cache=self.cache, prices=self.rates)
+            else:
+                changed = self.cache.refresh(self.db, self.pricing, self.rates, now)
+            if changed or not REPORT.is_file():
+                render_cache(self.cache, self.pricing, now)
+            self.dashboard.refresh = Refresh(datetime.now(UTC), not errors, tuple(warnings(problems)), tuple(failures))
+            state = "incomplete (" + ", ".join(errors) + ")" if errors else "ready"
+            return f"{state}. {outdated}" if outdated else state
+        except (OSError, HTTPException, KeyError, ValueError,
+                sqlite3.Error, subprocess.SubprocessError) as error:
+            self.cache = LiveUsage()  # A failed render must retry even when no new events arrive.
+            reason = error_kind(error)
+            self.dashboard.refresh = Refresh(self.dashboard.refresh.rendered,
+                                             failures=(f"Collection failed · {reason}.",))
+            return f"unavailable ({reason})"
+
+
 def main():
     if len(sys.argv) > 1:
         standalone()
         return
+    # As PID 1 in a container the default action of SIGTERM would be ignored.
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, lambda *_: sys.exit(0))
     namespace = os.environ.get("POD_NAMESPACE") or (SA / "namespace").read_text().strip()
     api = Kubernetes(
         namespace,
@@ -723,31 +787,11 @@ def main():
     budgeting = bool(os.environ.get("SVINCOLO_SPEND_DIR"))
     if budgeting:
         spend.initialize()
-    pricing = load_renderer(RENDERER)
-    cache = LiveUsage()
+    collector = Collector(db, api, dashboard, load_renderer(RENDERER), budgeting)
     last_log = None
     while True:
         begin = time.monotonic()
-        try:
-            errors = collect(db, api)
-            now = datetime.now(UTC)
-            problems = open_issues(db, now)
-            if incomplete(problems):
-                errors.append("invalid or conflicting usage")
-            rates = pricing.read_prices(PRICE_TABLE)
-            if budgeting and not errors:
-                changed = publish_usage(db, now, pricing, cache=cache, prices=rates)
-            else:
-                changed = cache.refresh(db, pricing, rates, now)
-            if changed or not REPORT.is_file():
-                render_cache(cache, pricing, now)
-            dashboard.refresh = Refresh(datetime.now(UTC), not errors, tuple(warnings(problems)))
-            state = "incomplete (" + ", ".join(errors) + ")" if errors else "ready"
-        except (OSError, HTTPException, KeyError, ValueError,
-                sqlite3.Error, subprocess.SubprocessError) as error:
-            cache = LiveUsage()  # A failed render must retry even when no new events arrive.
-            dashboard.refresh = Refresh(dashboard.refresh.rendered)
-            state = f"unavailable ({error_kind(error)})"
+        state = collector.poll()
         if last_log != state:
             print(f"cost-ui: {state}", file=sys.stderr, flush=True)
             last_log = state

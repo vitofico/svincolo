@@ -8,7 +8,9 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -276,6 +278,105 @@ class CollectorTest(unittest.TestCase):
         failed = subprocess.CalledProcessError(1, "render", stderr=b"Traceback\nKeyError: 'private'\n")
         self.assertEqual(collector.error_kind(failed), "renderer exit 1")
 
+    def test_pruned_dates_are_marked(self):
+        now = datetime.now(timezone.utc)
+        old, day = now - timedelta(days=200), timedelta(days=1)
+        with self.db:
+            for request, stamp in [("older", now - timedelta(days=300)), ("old", old), ("new", now)]:
+                collector.ingest(self.db, line(request, stamp).split(b" ", 1)[1], stamp)
+        collector.retention(self.db, now, 250, False)
+        self.assertEqual(collector.coverage(self.db, old, now), {})
+        # A second run without anything to delete keeps the mark of the first.
+        for days, deleted in [(250, 1), (90, 1), (90, 0)]:
+            result = collector.retention(self.db, now, days, True)
+            self.assertEqual((result["usage"], result["issues"]), (deleted, 0))
+        shown = collector.coverage(self.db, old, old + day)
+        self.assertEqual(collector.warnings(shown), ["Records from these dates were pruned. The totals are incomplete."])
+        self.assertEqual(collector.coverage(self.db, now - timedelta(days=89), now), {})
+        self.assertEqual(collector.open_issues(self.db, now), {})
+        self.assertFalse(collector.incomplete(shown))
+        self.assertEqual(collector.list_issues(self.db), [])
+
+    def test_offline_commands_print_the_cause(self):
+        missing = self.directory / "missing.json"
+        ledger = ["--data-dir", str(self.directory)]
+        for args, cause in [(["prune", "--data-dir", str(self.directory / "empty"), "--retain-days", "9"], "usage database does not exist"),
+                            (["prune", *ledger, "--retain-days", "0"], "retain-days must be positive"),
+                            (["import-jsonl", *ledger, "--spend-dir", str(self.directory / "spend"),
+                              "--prices", str(missing), "log"], str(missing))]:
+            result = subprocess.run([sys.executable, "-B", str(collector.__file__), *args],
+                                    capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(cause, result.stderr)
+
+    def test_sigterm_ends_the_live_collector(self):
+        script = f"""
+import sys
+sys.path[:0] = [{str(ROOT / "tests")!r}]
+from pathlib import Path
+from test_cost_collector import FakeAPI, collector
+collector.DATA = Path({str(self.directory)!r})
+collector.REPORT = collector.DATA / "index.html"
+collector.PRICE_TABLE = collector.DATA / "prices.json"
+collector.PRICE_TABLE.write_text("{{}}")
+collector.Kubernetes = lambda *_: FakeAPI()
+server = collector.Dashboard
+collector.Dashboard = lambda _, handler: server(("127.0.0.1", 0), handler)
+sys.argv = ["collector.py"]
+collector.main()
+"""
+        with subprocess.Popen([sys.executable, "-B", "-c", script], stderr=subprocess.PIPE, text=True,
+                              env={**os.environ, "POD_NAMESPACE": "fixture", "SVINCOLO_SPEND_DIR": ""}) as process:
+            self.addCleanup(process.kill)
+            assert process.stderr is not None
+            self.assertEqual(process.stderr.readline(), "cost-ui: ready\n")
+            process.send_signal(signal.SIGTERM)
+            self.assertEqual(process.wait(2), 0)
+            self.assertEqual(process.stderr.read(), "")
+
+    def test_polls_keep_the_last_valid_rates_and_show_what_failed(self):
+        table = self.directory / "prices.json"
+        valid = json.dumps({"cloud": {"model": {"2026-11-01": dict.fromkeys(collector.COUNTS[3:], 1000)}}})
+        now = datetime.now(timezone.utc)
+        api = FakeAPI()
+        api.current = line("one", now)
+        dashboard = SimpleNamespace(refresh=collector.Refresh())
+        pricing = collector.load_renderer(collector.RENDERER)
+        with patch.multiple(collector, REPORT=self.directory / "index.html", PRICE_TABLE=table), \
+                patch.object(collector.spend, "DIR", self.directory):
+            def poll(prices):
+                table.write_text(prices)
+                state = worker.poll()
+                return state, dashboard.refresh, collector.spend.read("usage.json")["periods"]["day"]["app"]
+
+            worker = collector.Collector(self.db, api, dashboard, pricing, True)
+            table.write_text("{")
+            self.assertEqual(worker.poll(), "unavailable (price table is not valid JSON at line 1)")
+            self.assertEqual(dashboard.refresh.failures, ("Collection failed · price table is not valid JSON at line 1.",))
+            self.assertFalse((self.directory / "usage.json").exists())
+
+            state, refresh, spent = poll(valid)
+            self.assertEqual((state, refresh.complete, refresh.failures), ("ready", True, ()))
+            self.assertEqual(spent, {"editor": 1_000_000})
+
+            # New usage is still counted while the table is broken.
+            api.current += line("two", now)
+            state, refresh, spent = poll('{"cloud": {"model": {"2026-13-01": {}}}}')
+            self.assertTrue(refresh.complete)
+            self.assertEqual(spent, {"editor": 2_000_000})
+            notice, = refresh.failures
+            self.assertRegex(notice, r"invalid rates for cloud/model on 2026-13-01\. Using the rates loaded at \S+ \d\d:\d\d UTC\.")
+            self.assertEqual(state, "ready. " + notice)
+            self.assertEqual(poll(valid)[1].failures, ())
+
+            api.current = HTTPError("https://irrelevant", 403, "private details", HTTPMessage(), None)
+            state, refresh, _ = poll(valid)
+            self.assertFalse(refresh.complete)
+            self.assertEqual(refresh.failures, ("Collection problem · current log read: HTTP 403.",
+                                                "Collection problem · no current router logs."))
+            api.current = b""
+            self.assertEqual(poll(valid)[1].failures, ())
+
     def test_silent_clients_are_disconnected(self):
         with patch.object(collector.Handler, "timeout", .2), \
                 collector.Dashboard(("127.0.0.1", 0), collector.Handler) as server:
@@ -338,6 +439,10 @@ class CollectorTest(unittest.TestCase):
                 handler.do_GET()
             return response[0], handler.wfile.getvalue().decode(), headers
 
+        def logged():
+            # The interpreter reports objects left by other tests in the same stream.
+            return [row for row in errors.getvalue().splitlines() if row.startswith("cost-ui:")]
+
         now = datetime.now(timezone.utc)
         ready = fetch(collector.Refresh(now, True))
         self.assertEqual(ready[0], 200)
@@ -349,6 +454,10 @@ class CollectorTest(unittest.TestCase):
         response, body, _ = fetch(collector.Refresh(now, True), f"/?start={day}&end={day}")
         self.assertEqual(response, 200)
         self.assertIn("1 request · 1 attempt", body)
+        failed = collector.Refresh(now, False, ("About this month.",), ("Collection problem · HTTP 403.",))
+        _, body, _ = fetch(failed, f"/?start={day}&end={day}")
+        self.assertIn("<aside>Collection problem · HTTP 403.</aside>", body)
+        self.assertNotIn("About this month.", body)
         _, body, _ = fetch(collector.Refresh(), f"/?start={day}&end={day}")
         self.assertIn("The first collection has not finished yet.", body)
         self.assertNotIn("<time data-local", body)
@@ -367,13 +476,13 @@ class CollectorTest(unittest.TestCase):
             response, body, headers = fetch(collector.Refresh(now, True), f"/?start={day}&end={day}")
         self.assertEqual((response, headers["Retry-After"]), (503, "5"))
         self.assertIn(f'value="{day}"', body)
-        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(logged(), [])
         prices.write_text('{"cloud": {"model": {"2026-13-01": {}}}}')
         response, body, _ = fetch(collector.Refresh(now, True), f"/?start={day}&end={day}")
         self.assertEqual(response, 503)
         self.assertIn("could not be generated", body)
-        self.assertEqual(errors.getvalue(), "cost-ui: range report failed (renderer exit 2, "
-                                            "invalid rates for cloud/model on 2026-13-01)\n")
+        self.assertEqual(logged(), ["cost-ui: range report failed (renderer exit 2, "
+                                    "invalid rates for cloud/model on 2026-13-01)"])
         report.write_text("<main>Report</main>")
         for refresh in (collector.Refresh(now, False),
                         collector.Refresh(now - collector.STALE_AFTER - timedelta(seconds=1), True)):

@@ -44,6 +44,12 @@ def main(directory):
         pages["report"] = renderer["render_live"](
             result.stdout, date(2026, 11, 1), date(2026, 11, 30), "Last refreshed", False, [],
             "aliases.html", datetime.fromtimestamp(1793491200, timezone.utc))
+        pages["stale"] = renderer["render_live"](
+            result.stdout, date(2026, 11, 1), date(2026, 11, 30),
+            "Collection is stale or incomplete. Snapshot refreshed 2026-11-01 00:00:00 UTC.", True,
+            ["Collection problem · current log read: HTTP 403."], "aliases.html",
+            datetime.fromtimestamp(1793491200, timezone.utc),
+            blocked=["App app-01 reached its month hard cap of $5. New calls are refused until 2026-12-01 00:00 UTC."])
     finally:
         test.doCleanups()
     for name, body in pages.items():

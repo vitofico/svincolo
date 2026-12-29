@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import re
+import signal
 import ssl
 import time
 import tomllib
@@ -722,6 +723,8 @@ def budget_forms(config, draft=None, error="", invalid="", notice="", target="")
                 fields.append(f'<label>{label}<input aria-label="{label} for {scope} {escape(name)}" '
                               f'inputmode="{"numeric" if tokens else "decimal"}" name="{key}" '
                               f'placeholder="Unlimited" value="{escape(saved.get(key, default))}"{mark}></label>{problem}')
+            if rule.get("reserve_micro_usd"):
+                windows.append(f'<p>Reserves ${spend.label(rule["reserve_micro_usd"])} per call</p>')
             if matches:
                 windows.append(f'<p>Current {cap_summary(scope, rule)}</p>')
             card = f"cap-{scope}-{name}"
@@ -782,6 +785,10 @@ def prepare_budget(form):
             token = checked(spend.tokens, form.get("token_" + key, ""), "token_" + key)
             if token is not None and window.get("app_tokens", {}).get(name, 0) >= token:
                 warnings.append(f"Recorded {period} tokens already reach this {key} cap.")
+    reserve = spend.read("limits.json")[scope].get(name, {}).get("reserve_micro_usd")
+    if reserve and form["hard"] == "":
+        warnings.append(f"Without a hard USD cap the reservation of ${spend.label(reserve)} per call is removed too. "
+                        "A later hard cap starts without it.")
     return warnings
 
 
@@ -1213,4 +1220,7 @@ if __name__ == "__main__":
         for path in (ACCOUNT / "ca.crt", ACCOUNT / "token", DIGEST):
             if not path.is_file() or not os.access(path, os.R_OK):
                 raise SystemExit(f"Editor mount unavailable. Check {path}")
+        # As PID 1 in a container the default action of SIGTERM would be ignored.
+        for number in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(number, lambda *_: sys.exit(0))
         ThreadingHTTPServer(("0.0.0.0", 8082), Handler).serve_forever()

@@ -238,26 +238,33 @@ def simulate(spec):
                            "Exact for this model only. No live prediction error bound."}
 
 
+class LogError(ValueError):
+    """Names the line of the usage log at fault, not the snapshot."""
+
+
 def records(spec, report):
     """Reuse the collector's decoder and conflict policy for historical events."""
     seen = {}
     with Path(spec["log"]).open(encoding="utf-8") as fp:
-        for line in fp:
+        for number, line in enumerate(fp, 1):
             if not line.strip():
                 continue
-            event = report["decode_event"](json.loads(line))
-            if event is None:
-                continue
-            when = datetime.fromtimestamp(event["timestamp_s"], timezone.utc)
-            if when.strftime("%Y-%m") != spec["month"]:
-                continue
-            key = event["request_id"]
-            if key in seen:
-                if seen[key] != event:
+            try:
+                event = report["decode_event"](json.loads(line))
+                if event is None:
+                    continue
+                when = datetime.fromtimestamp(event["timestamp_s"], timezone.utc)
+                if when.strftime("%Y-%m") != spec["month"]:
+                    continue
+                if seen.get(event["request_id"], event) != event:
                     raise ValueError("conflicting usage for the same request ID")
-                continue
-            seen[key] = event
-            yield event
+            except (ValueError, RecursionError) as error:
+                # The parser's own position always counts from the start of this line.
+                reason = "invalid JSON" if isinstance(error, (json.JSONDecodeError, RecursionError)) else error
+                raise LogError(f"{spec['log']}:{number}: {reason}") from error
+            if event["request_id"] not in seen:
+                seen[event["request_id"]] = event
+                yield event
 
 
 def billing(spec, *, reprice=False):
@@ -328,6 +335,8 @@ def main():
     try:
         snapshot = json.loads(args.snapshot.read_text(encoding="utf-8")) if args.snapshot else json.load(sys.stdin)
         result = COMMANDS[args.command](snapshot)
+    except LogError as error:
+        parser.exit(2, f"{args.command}: {error}\n")
     except (ValueError, KeyError, TypeError, OSError, AttributeError, IndexError) as error:
         parser.exit(2, f"{args.command}: invalid snapshot ({error})\n")
     print(json.dumps(result, indent=2, sort_keys=True))

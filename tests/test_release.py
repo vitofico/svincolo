@@ -31,7 +31,7 @@ elif command == "gh":
         if "--paginate" in args:
             print("[]")
         elif "--method" not in args:
-            print("other" if state == "superseded" else "rev")
+            print("other" if state == "superseded" else os.environ["GITHUB_SHA"])
     elif args[:2] == ["run", "download"]:
         import shutil
         arch = args[args.index("--name")+1].split("-")[-1]
@@ -54,7 +54,7 @@ elif command == "skopeo":
 '''
 
 
-def candidate(root, arch):
+def candidate(root, arch, revision="rev"):
     folder = root / arch
     folder.mkdir(parents=True)
     index = {"manifests": [{"mediaType": "application/vnd.oci.image.manifest.v1+json",
@@ -66,7 +66,7 @@ def candidate(root, arch):
         info.size = len(content)
         archive.addfile(info, io.BytesIO(content))
     (folder / "svincolo").write_text(arch)
-    info = {"predicate": {"runDetails": {"metadata": {"buildkit_metadata": {"vcs": {"revision": "rev"}}}}}}
+    info = {"predicate": {"runDetails": {"metadata": {"buildkit_metadata": {"vcs": {"revision": revision}}}}}}
     info["subject"] = [{"digest": {"sha256": hashlib.sha256(arch.encode()).hexdigest()}}]
     (folder / "provenance.intoto.json").write_text(json.dumps(info))
     (folder / "stress.json").write_text('{"startup_ms": 31}')
@@ -133,11 +133,69 @@ class ReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "asset mismatch"):
             release["verify"](assets)
 
-    def test_publish_steps_are_idempotent(self):
-        for command in ["gh", "git", "skopeo", "docker", "jq", "cosign"]:
+    def fake(self, *commands, script=FAKES):
+        for command in commands:
             fake = self.root / command
-            fake.write_text(f"#!{sys.executable} -S\n{FAKES}")
+            fake.write_text(f"#!{sys.executable} -S\n{script}")
             fake.chmod(0o755)
+
+    def test_release_notes_list_the_changes_since_the_previous_version(self):
+        self.fake("gh", "skopeo", "docker", "jq", "cosign")
+        repository = self.root / "repository"
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(repository), "-c", "user.name=fixture", "-c",
+                                            "user.email=fixture@example.invalid", *args], text=True).strip()
+        repository.mkdir()
+        git("init", "-q")
+        for tag, subjects, previous, changes in [
+                ("2026.01.0", ["First"], None, []),
+                ("2026.01.1", ["Second", "Third"], "2026.01.0", ["- Third", "- Second"])]:
+            for subject in subjects:
+                git("commit", "-q", "--allow-empty", "-m", subject)
+            revision = git("rev-parse", "HEAD")
+            git("tag", tag)
+            candidates = self.root / tag
+            for arch in release["ARCHES"]:
+                candidate(candidates, arch, revision)
+            calls = self.root / (tag + ".log")
+            env = dict(PATH=f"{self.root}:{os.environ['PATH']}", STATE="reserved", GIT_DIR=str(repository / ".git"),
+                       GITHUB_REPOSITORY="fixture/svincolo", GITHUB_SHA=revision, GITHUB_ACTOR="fixture",
+                       GITHUB_RUN_ID="unit", GH_TOKEN="synthetic", TMPDIR=str(self.root),
+                       CANDIDATES=str(candidates), CALLS=str(calls), INDEX=str(self.root / "index"))
+            result = subprocess.run(["bash", "scripts/publish-release.sh"], cwd=ROOT, env=env,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            notes = Path(calls.read_text().split("--notes-file ")[1].splitlines()[0]).read_text()
+            self.assertIn(f"# Svincolo {tag}\n", notes)
+            _, heading, listed = notes.partition(f"\n## Changes since {previous}\n\n")
+            self.assertEqual(bool(heading), previous is not None)
+            self.assertEqual([row for row in listed.splitlines() if row.startswith("- ")], changes)
+
+    def test_failed_image_checks_print_the_container_log(self):
+        self.fake("docker", script="""
+import os, sys
+with open(os.environ["CALLS"], "a") as out:
+    print(*sys.argv[1:], file=out)
+if sys.argv[1] == "create":
+    print("container")
+elif sys.argv[1] == "logs":
+    print("fixture startup error")
+elif sys.argv[1] == "image":
+    print({"{{.Os}}/{{.Architecture}}": "linux/amd64", "{{.Config.User}}": "65532:65532"}.get(sys.argv[-1], "rev"))
+elif sys.argv[1] == "cp":
+    open(sys.argv[-1], "w").write("another build")
+""")
+        calls = self.root / "calls"
+        result = subprocess.run(["sh", "scripts/check-image.sh", "image", "linux/amd64", "rev", "LICENSE"], cwd=ROOT,
+                                env=dict(PATH=f"{self.root}:{os.environ['PATH']}", TMPDIR=str(self.root), CALLS=str(calls)),
+                                capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("fixture startup error", result.stderr)
+        self.assertEqual(calls.read_text().splitlines()[-1], "rm -f container")
+
+    def test_publish_steps_are_idempotent(self):
+        self.fake("gh", "git", "skopeo", "docker", "jq", "cosign")
         for state in ("fresh", "reserved", "draft", "published", "superseded"):
             with self.subTest(state=state):
                 calls = self.root / f"{state}.log"

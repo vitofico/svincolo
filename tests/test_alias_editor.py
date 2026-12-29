@@ -585,6 +585,44 @@ key_file = "openai.key"
             for link in links:
                 self.assertIn('rel="noreferrer"', link)
 
+    def test_reservations_are_visible_and_not_dropped_silently(self):
+        with budgets() as (obj, module, _):
+            rule = dict(period="month", soft=None, hard=5_000_000, reserve_micro_usd=100_000)
+            module.atomic("limits.json", {"app": {"spunto": rule}, "provider": {}})
+            self.assertEqual(editor.page(CONFIG, "1").count("Reserves $0.1 per call"), 1)
+            form = dict(action="budget", scope="app", name="spunto", period="month", soft="1", hard="",
+                        revision=module.revision(module.read("limits.json")))
+            obj.submit(dict(form))
+            self.assertIn("reservation of $0.1 per call is removed too", obj.send.call_args.args[1])
+            self.assertEqual(module.read("limits.json")["app"]["spunto"], rule)
+            obj.submit(dict(form, hard="4"))
+            self.assertEqual(module.read("limits.json")["app"]["spunto"], dict(rule, soft=1_000_000, hard=4_000_000))
+
+    def test_sigterm_ends_the_editor(self):
+        import signal
+        import subprocess
+        script = f"""
+import http.server, runpy
+class Server(http.server.ThreadingHTTPServer):
+    def __init__(self, _, handler):
+        super().__init__(("127.0.0.1", 0), handler)
+        print("listening", flush=True)
+http.server.ThreadingHTTPServer = Server
+runpy.run_path({str(editor.__file__)!r}, run_name="__main__")
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("ca.crt", "token", "digest"):
+                (Path(directory) / name).touch()
+            env = dict(editor.os.environ, ALIAS_ACCOUNT_DIR=directory, ALIAS_DIGEST_FILE=directory + "/digest")
+            with subprocess.Popen([sys.executable, "-B", "-c", script], env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as process:
+                self.addCleanup(process.kill)
+                assert process.stdout is not None and process.stderr is not None
+                self.assertEqual(process.stdout.readline(), "listening\n")
+                process.send_signal(signal.SIGTERM)
+                self.assertEqual(process.wait(2), 0)
+                self.assertEqual(process.stderr.read(), "")
+
     def test_app_token_and_comma_caps_round_trip(self):
         from types import SimpleNamespace
         from unittest.mock import Mock

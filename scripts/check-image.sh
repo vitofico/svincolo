@@ -8,8 +8,16 @@ executable=$4
 tmp=$(mktemp -d)
 container=
 cleanup() {
-    if [ -n "$container" ]; then docker rm -f "$container" >/dev/null 2>&1 || true; fi
+    status=$?
+    if [ -n "$container" ]; then
+        if [ "$status" -ne 0 ]; then
+            docker logs --tail 50 "$container" >&2 || true
+            docker inspect "$container" --format '{{json .State}}' >&2 || true
+        fi
+        docker rm -f "$container" >/dev/null 2>&1 || true
+    fi
     rm -rf "$tmp"
+    exit "$status"
 }
 trap cleanup EXIT
 chmod 755 "$tmp"

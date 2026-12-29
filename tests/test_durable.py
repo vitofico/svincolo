@@ -194,6 +194,15 @@ durable_queue_limit = 1
         self.assertEqual(status, 202)
         self.assertEqual(json.loads(body)["state"], "queued")
         path = second["Location"]
+        spec = json.loads(pathlib.Path("docs/tools-openapi.json").read_text())["components"]
+        job = json.loads(body)
+        schema = spec["schemas"]["Job"]
+        self.assertEqual(set(job), set(schema["required"]))
+        self.assertEqual(set(job), set(schema["properties"]))
+        self.assertIn(job["state"], schema["properties"]["state"]["enum"])
+        self.assertEqual(job["result"], path + "/result")
+        for name in spec["responses"]["PendingJob"]["headers"]:
+            self.assertIn(name, second)
         self.assertEqual(request(port, path, actor="bob")[0], 404)
         self.assertEqual(post(port, "changed", "two")[0], 409)
         self.assertEqual(post(port, "pending", "two")[2]["Location"], path)
