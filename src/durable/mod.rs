@@ -235,6 +235,24 @@ fn estimate(body: &[u8]) -> i64 {
         .min(i64::MAX as u64) as i64
 }
 
+/// Settings that need the database, or that it needs. The database is opened
+/// once at startup, so a reload must fit what is there.
+pub(crate) fn check(cfg: &Config, database: bool) -> Result<(), String> {
+    let conflict = if database {
+        cfg.callers
+            .is_empty()
+            .then_some("durable queue requires authenticated callers")
+    } else if !cfg.chat_fallbacks.is_empty() {
+        Some("chat_fallbacks requires SVINCOLO_DATABASE_URL")
+    } else {
+        cfg.routes
+            .values()
+            .any(|r| r.upstream.tokens_per_minute.is_some())
+            .then_some("tokens_per_minute requires SVINCOLO_DATABASE_URL")
+    };
+    conflict.map_or(Ok(()), |reason| Err(reason.into()))
+}
+
 impl Store {
     /// Wakes readers of a job that this process is executing.
     fn progress(&self, id: &str) -> Arc<Notify> {
@@ -342,22 +360,11 @@ impl Store {
     }
 
     pub(super) async fn open(cfg: &Config) -> Result<Option<Arc<Self>>, String> {
-        let Some(url) = std::env::var_os("SVINCOLO_DATABASE_URL") else {
-            if !cfg.chat_fallbacks.is_empty() {
-                return Err("chat_fallbacks requires SVINCOLO_DATABASE_URL".into());
-            }
-            if cfg
-                .routes
-                .values()
-                .any(|r| r.upstream.tokens_per_minute.is_some())
-            {
-                return Err("tokens_per_minute requires SVINCOLO_DATABASE_URL".into());
-            }
+        let url = std::env::var_os("SVINCOLO_DATABASE_URL");
+        check(cfg, url.is_some())?;
+        let Some(url) = url else {
             return Ok(None);
         };
-        if cfg.callers.is_empty() {
-            return Err("durable queue requires authenticated callers".into());
-        }
         let failed = |what: &'static str| move |e: Error| format!("{what} ({})", cause(&e));
         let mut session: Session = url
             .to_str()
@@ -463,9 +470,9 @@ impl Store {
         let tpm = u.tokens_per_minute.map(|n| i64::from(n.get()));
         if tpm.is_some_and(|max| tokens > max) {
             return Err(Fault::local(
-                429,
+                413,
                 "token_limit",
-                "Request exceeds the token budget.",
+                "The estimated tokens of this request exceed the upstream's tokens_per_minute limit.",
             ));
         }
         let cap = u.max_concurrent.unwrap_or(s.max) as i32;

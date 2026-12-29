@@ -47,6 +47,16 @@ enum Phase {
     Upload,
 }
 
+impl Waiting {
+    fn eligible(&self, now: Instant) -> bool {
+        self.ready_at <= now
+            && self
+                .limit
+                .as_ref()
+                .is_none_or(|(scope, limit)| scope.available(*limit))
+    }
+}
+
 struct Ticket<'a> {
     queue: &'a Queue,
     id: u64,
@@ -96,13 +106,7 @@ impl State {
     fn next(&self, now: Instant) -> Option<u64> {
         self.waiting
             .iter()
-            .filter(|(_, entry)| {
-                entry.ready_at <= now
-                    && entry
-                        .limit
-                        .as_ref()
-                        .is_none_or(|(scope, limit)| scope.available(*limit))
-            })
+            .filter(|(_, entry)| entry.eligible(now))
             .min_by_key(|(id, entry)| {
                 (
                     entry.phase,
@@ -245,7 +249,13 @@ impl Dispatch<'_> {
             .map_or(now + self.wait.duration, |(_, deadline)| deadline);
         let blocked = {
             let mut state = queue.state.lock().unwrap();
-            if !state.waiting.values().any(|entry| entry.phase <= phase) {
+            // Entries held back by their own caller's limits cannot use a
+            // free slot, so they do not keep other callers from it.
+            if !state
+                .waiting
+                .values()
+                .any(|entry| entry.phase <= phase && entry.eligible(now))
+            {
                 match self.try_enter(&mut state, phase) {
                     Ok(()) => return Ok(()),
                     Err(blocked) => blocked,
@@ -623,6 +633,69 @@ mod tests {
             assert_eq!(upstream.queue.depth(), 0);
             assert_eq!(budget.used(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn waiters_blocked_by_their_own_caller_leave_free_slots_to_others() {
+        use crate::rate::Rate;
+
+        let (_drain, rx) = watch::channel(false);
+        let active = Arc::new(Capacity::default());
+        let upstream = Arc::new(Capacity::default());
+        let budget = Arc::new(Capacity::default());
+        let busy = Arc::new(Capacity::default());
+        let other = Arc::new(Capacity::default());
+        let rate = Rate {
+            per_minute: None,
+            burst: None,
+            generation: 1,
+            effective_at: std::time::Instant::now(),
+        };
+        let dispatch = |name, caller, duration| Dispatch {
+            active: Limit {
+                capacity: &active,
+                max: 10,
+            },
+            caller: Some(CallerLimit {
+                name,
+                limit: Limit {
+                    capacity: caller,
+                    max: 1,
+                },
+                over_limit: OverLimit::Queue,
+            }),
+            upstream: Limit {
+                capacity: &upstream,
+                max: 2,
+            },
+            wait: Wait {
+                limit: 1,
+                duration,
+                aging: None,
+                priority: Priority::Interactive,
+                budget: &budget,
+                bytes: 1,
+                max_bytes: 10,
+                resumed: None,
+            },
+            slots: Slots::default(),
+            rate: AttemptBudget::new(Some((&caller.rate, rate)), (&upstream.rate, rate)),
+            drain: rx.clone(),
+            peer: None,
+        };
+        let held = busy.reserve(1, 1).unwrap();
+        let mut waiting = dispatch("busy", &busy, Duration::from_secs(5));
+        let mut waiting = Box::pin(waiting.admit(None));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let mut first = dispatch("other", &other, Duration::ZERO);
+        assert!(first.admit(None).await.is_ok());
+        drop(first);
+
+        // The same waiter goes first once its own caller has room.
+        drop(held);
+        let refused = dispatch("other", &other, Duration::ZERO).admit(None).await;
+        assert_eq!(refused.err().unwrap().code, UPSTREAM_BUSY.code);
+        assert!(waiting.await.is_ok());
     }
 
     #[test]

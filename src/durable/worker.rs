@@ -1,9 +1,18 @@
 use super::*;
-use tokio::time::{Interval, MissedTickBehavior};
+use serde_json::{Value, json};
+use tokio::{
+    task::{self, JoinError},
+    time::{Interval, MissedTickBehavior},
+};
+use tokio_postgres::SimpleQueryMessage;
+
+/// The job that each running task owns.
+type Executing = HashMap<task::Id, String>;
 
 pub(in crate::server) async fn run(app: Arc<App>) {
     let store = app.store.as_ref().unwrap();
     let mut tasks = JoinSet::new();
+    let mut executing = Executing::new();
     let mut maintenance = every(Duration::from_millis(500));
     let mut retention = every(Duration::from_secs(60));
     let [mut claims, mut recovery, mut cleanup] =
@@ -17,8 +26,9 @@ pub(in crate::server) async fn run(app: Arc<App>) {
                 Ok(row) => {
                     claims.clear();
                     if let Some(row) = row {
-                        let worker = app.clone();
-                        tasks.spawn(execute(worker, row));
+                        let id = row.get("id");
+                        let task = tasks.spawn(execute(app.clone(), row));
+                        executing.insert(task.id(), id);
                         continue;
                     }
                 }
@@ -32,12 +42,9 @@ pub(in crate::server) async fn run(app: Arc<App>) {
         }
         tokio::select! {
             _ = drain.changed() => break,
-            _ = maintenance.tick() => {
-                let db=store.shared().await;
-                match db.batch_execute(include_str!("maintenance.sql")).await {
-                    Ok(()) => recovery.clear(),
-                    Err(e) => {recovery.record(&e);},
-                }
+            _ = maintenance.tick() => match maintain(store, &executing).await {
+                Ok(()) => recovery.clear(),
+                Err(e) => {recovery.record(&e);},
             },
             _ = retention.tick() => match retire(store).await {
                 Ok(more) => {
@@ -46,12 +53,29 @@ pub(in crate::server) async fn run(app: Arc<App>) {
                 },
                 Err(e) => {cleanup.record(&e);},
             },
-            _ = tasks.join_next(), if !tasks.is_empty() => {},
+            Some(ended) = tasks.join_next_with_id() => settle(&mut executing, ended),
             _ = store.wake.notified() => {},
             _ = tokio::time::sleep(Duration::from_millis(100)) => {},
         }
     }
-    while tasks.join_next().await.is_some() {}
+    while let Some(ended) = tasks.join_next_with_id().await {
+        settle(&mut executing, ended);
+        if let Err(e) = abandon(store, &executing).await {
+            recovery.record(&e);
+        }
+    }
+}
+
+fn settle(executing: &mut Executing, ended: Result<(task::Id, ()), JoinError>) {
+    match ended {
+        Ok((task, ())) => {
+            executing.remove(&task);
+        }
+        Err(e) => {
+            let job = executing.remove(&e.id()).unwrap_or_default();
+            eprintln!("svincolo: durable worker task failed (job {job})");
+        }
+    }
 }
 
 fn every(period: Duration) -> Interval {
@@ -111,20 +135,57 @@ async fn retire(store: &Store) -> Result<bool, Error> {
     Ok(removed == BATCH as u64)
 }
 
+/// Moves jobs whose worker or deadline is gone, and names each of them.
+async fn maintain(store: &Store, executing: &Executing) -> Result<(), Error> {
+    let db = store.shared().await;
+    for message in db.simple_query(include_str!("maintenance.sql")).await? {
+        if let SimpleQueryMessage::Row(row) = message {
+            let field = |name| row.get(name).unwrap_or_default();
+            log_job(
+                field("event"),
+                field("id"),
+                field("actor"),
+                field("upstream"),
+                json!({}),
+            );
+        }
+    }
+    drop(db);
+    abandon(store, executing).await
+}
+
+/// Ends jobs left running by a task that panicked or could not record an
+/// outcome. They would hold a shared slot until a restart.
+async fn abandon(store: &Store, executing: &Executing) -> Result<(), Error> {
+    let executing: Vec<&str> = executing.values().map(String::as_str).collect();
+    let db = store.shared().await;
+    for row in db.query(include_str!("abandon.sql"), &[&executing]).await? {
+        let id = row.get("id");
+        log_job(
+            "job_uncertain",
+            id,
+            row.get("actor"),
+            row.get("upstream"),
+            json!({}),
+        );
+        store.progress(id).notify_waiters();
+    }
+    Ok(())
+}
+
+fn log_job(event: &str, id: &str, actor: &str, upstream: &str, details: Value) {
+    let mut row = json!({"event":event,"request_id":id,"caller":actor,"upstream":upstream});
+    if let (Some(row), Value::Object(details)) = (row.as_object_mut(), details) {
+        row.extend(details);
+    }
+    crate::output::diagnostic(row);
+}
+
+// The run loop ends a job that could not record its outcome.
 async fn execute(app: Arc<App>, row: Row) {
     let store = app.store.as_ref().unwrap();
-    let id: String = row.get("id");
     if let Err(e) = perform(&app, store, row).await {
         log_fault("result", &e);
-        let db = store.shared().await;
-        let _ = db
-            .execute(
-                "UPDATE sv_jobs SET state='uncertain',finished=now(),payload=NULL,request=NULL
-          WHERE id=$1 AND state='running' AND worker=pg_backend_pid()",
-                &[&id],
-            )
-            .await;
-        store.progress(&id).notify_waiters();
     }
 }
 
@@ -267,6 +328,16 @@ async fn perform(app: &Arc<App>, store: &Store, row: Row) -> Result<(), Error> {
             )
             .await?;
         if changed == 1 {
+            // A local refusal is already logged as admission_refused.
+            if !waiting {
+                log_job(
+                    "job_retry",
+                    id,
+                    &job.actor,
+                    &upstream,
+                    json!({"attempts":attempts,"status":status,"delay_s":delay}),
+                );
+            }
             return Ok(());
         }
     }
@@ -393,15 +464,13 @@ async fn switch_provider(
     let Some(caller) = cfg.callers.iter().find(|c| c.name == actor) else {
         return Ok(false);
     };
-    let Some(route) = cfg.routes.get(&name) else {
+    let (Some(route), Some(original)) = (cfg.routes.get(&name), cfg.routes.get(primary)) else {
         return Ok(false);
     };
     if route.revision != revision
         || cfg.chat_fallbacks.get(primary) != Some(&name)
-        || !cfg.routes.get(primary).is_some_and(|r| {
-            msg.headers
-                .iter()
-                .any(|(k, v)| k == "x-svincolo-expect-route-revision" && v == r.revision.as_bytes())
+        || !msg.headers.iter().any(|(k, v)| {
+            k == "x-svincolo-expect-route-revision" && v == original.revision.as_bytes()
         })
     {
         return Ok(false);
@@ -462,5 +531,14 @@ async fn switch_provider(
         )
         .await?;
     tx.commit().await?;
+    if n == 1 {
+        log_job(
+            "job_fallback",
+            id,
+            actor,
+            &original.upstream.name,
+            json!({"provider":original.upstream.provider,"fallback_provider":u.provider}),
+        );
+    }
     Ok(n == 1)
 }

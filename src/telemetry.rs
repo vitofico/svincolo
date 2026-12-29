@@ -135,6 +135,7 @@ impl ReloadStatus {
 
 pub struct Completion {
     pub id: String,
+    dispatch_id: String,
     pub outcome: &'static str,
     bytes: u64,
     expected: Option<u64>,
@@ -142,9 +143,16 @@ pub struct Completion {
     emit: bool,
 }
 impl Completion {
-    pub fn new(id: String, expected: Option<u64>, started: Instant, emit: bool) -> Self {
+    pub fn new(
+        id: String,
+        dispatch_id: String,
+        expected: Option<u64>,
+        started: Instant,
+        emit: bool,
+    ) -> Self {
         Self {
             id,
+            dispatch_id,
             outcome: if expected == Some(0) {
                 "complete"
             } else {
@@ -175,7 +183,7 @@ impl Drop for Completion {
             INTERRUPTED.fetch_add(1, Relaxed);
         }
         if self.emit {
-            let event = json!({"event":"response_end","request_id":self.id,"outcome":self.outcome,"bytes":self.bytes,"duration_ms":self.started.elapsed().as_millis()});
+            let event = json!({"event":"response_end","request_id":self.id,"dispatch_id":self.dispatch_id,"outcome":self.outcome,"bytes":self.bytes,"duration_ms":self.started.elapsed().as_millis()});
             crate::output::diagnostic(event);
         }
     }

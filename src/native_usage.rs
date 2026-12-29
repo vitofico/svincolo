@@ -3,7 +3,7 @@ mod trim;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sse::Events;
-use trim::{LongStringTrimmer, VectorTrimmer};
+use trim::{LongStringTrimmer, VECTOR_LIMIT, VectorTrimmer};
 
 use crate::config::Surface;
 
@@ -15,10 +15,23 @@ pub const MAX_BUFFER_BYTES: usize = 512 * 1024;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Tokens {
+    #[serde(deserialize_with = "or_default")]
     pub input_tokens: u64,
+    #[serde(deserialize_with = "or_default")]
     pub cache_read_input_tokens: u64,
+    #[serde(deserialize_with = "or_default")]
     pub cache_creation_input_tokens: u64,
+    #[serde(deserialize_with = "or_default")]
     pub output_tokens: u64,
+}
+
+/// Some providers send null for a counter that does not apply.
+pub(crate) fn or_default<'de, D, T>(de: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::deserialize(de).map(Option::unwrap_or_default)
 }
 
 impl Tokens {
@@ -99,7 +112,14 @@ impl From<[u64; 4]> for Units {
 pub struct NativeUsage {
     surface: Surface,
     body: Body,
+    stopped: Option<&'static str>,
 }
+
+// Why an inspected answer has no usage. Logged as observation_skipped.
+const TOO_LARGE: &str = "too_large";
+const INVALID_USAGE: &str = "invalid_usage";
+const NOT_REPORTED: &str = "not_reported";
+const INCOMPLETE_STREAM: &str = "incomplete_stream";
 
 enum Body {
     Ignore,
@@ -131,7 +151,11 @@ impl NativeUsage {
         } else {
             Body::Ignore
         };
-        Self { surface, body }
+        Self {
+            surface,
+            body,
+            stopped: None,
+        }
     }
 
     pub fn reservation(&mut self, length: Option<u64>) -> Option<usize> {
@@ -152,26 +176,43 @@ impl NativeUsage {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
-        match &mut self.body {
+        let stopped = match &mut self.body {
             Body::Json(buffer, limit) => {
-                if bytes.len() <= *limit - buffer.len() {
+                let fits = bytes.len() <= *limit - buffer.len();
+                if fits {
                     append(buffer, bytes, *limit);
-                } else {
-                    self.body = Body::Ignore;
                 }
+                (!fits).then_some(TOO_LARGE)
             }
             Body::Embeddings(buffer, trimmer) => {
-                if !trimmer.feed(buffer, bytes) {
-                    self.body = Body::Ignore;
-                }
+                (!trimmer.feed(buffer, bytes)).then_some(if buffer.len() >= VECTOR_LIMIT {
+                    TOO_LARGE
+                } else {
+                    INVALID_USAGE
+                })
             }
-            Body::Images(buffer, trimmer) => {
-                if !trimmer.feed(buffer, bytes) {
-                    self.body = Body::Ignore;
-                }
+            Body::Images(buffer, trimmer) => (!trimmer.feed(buffer, bytes)).then_some(TOO_LARGE),
+            Body::Events(events) => {
+                events.feed(self.surface, bytes);
+                None
             }
-            Body::Events(events) => events.feed(self.surface, bytes),
-            Body::Ignore => {}
+            Body::Ignore => None,
+        };
+        if stopped.is_some() {
+            self.stopped = stopped;
+            self.body = Body::Ignore;
+        }
+    }
+
+    /// Explains a missing result. A body can end before all of it was seen.
+    pub fn reason(&self, ended: bool) -> &'static str {
+        match &self.body {
+            Body::Ignore => self.stopped.unwrap_or(NOT_REPORTED),
+            Body::Events(events) => events.reason(),
+            _ if !ended => INCOMPLETE_STREAM,
+            Body::Json(buffer, _) | Body::Images(buffer, _) | Body::Embeddings(buffer, _) => {
+                unreported(buffer)
+            }
         }
     }
 
@@ -250,12 +291,18 @@ fn count_images<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u64, D::Error
         fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<u64, A::Error> {
             #[derive(Deserialize)]
             struct Image<'a> {
-                b64_json: Option<&'a str>,
-                url: Option<&'a str>,
+                // Raw text, because a string with escapes cannot be borrowed.
+                #[serde(borrow)]
+                b64_json: Option<&'a RawValue>,
+                #[serde(borrow)]
+                url: Option<&'a RawValue>,
             }
+            let filled = |field: Option<&RawValue>| {
+                field.is_some_and(|raw| raw.get().starts_with('"') && raw.get().len() > 2)
+            };
             let mut count = 0;
             while let Some(image) = seq.next_element::<Image<'de>>()? {
-                if image.b64_json.is_none_or(str::is_empty) && image.url.is_none_or(str::is_empty) {
+                if !filled(image.b64_json) && !filled(image.url) {
                     return Err(serde::de::Error::custom("incomplete image result"));
                 }
                 count += 1;
@@ -266,8 +313,16 @@ fn count_images<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u64, D::Error
     de.deserialize_seq(Counter)
 }
 
-fn fits(buffer: &[u8], bytes: &[u8]) -> bool {
-    bytes.len() <= MAX_BUFFER_BYTES - buffer.len()
+fn unreported(body: &[u8]) -> &'static str {
+    #[derive(Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        usage: Option<&'a RawValue>,
+    }
+    match serde_json::from_slice::<Envelope<'_>>(body) {
+        Ok(Envelope { usage: None }) => NOT_REPORTED,
+        _ => INVALID_USAGE,
+    }
 }
 
 fn append(buffer: &mut Vec<u8>, bytes: &[u8], limit: usize) {
@@ -363,9 +418,9 @@ fn decode<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
 #[derive(Deserialize)]
 struct MessageUsage<'a> {
     input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     cache_read_input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     cache_creation_input_tokens: u64,
     cache_creation: Option<CacheCreation>,
     service_tier: Option<&'a str>,
@@ -424,7 +479,9 @@ struct ResponseUsage {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct InputDetails {
+    #[serde(deserialize_with = "or_default")]
     cached_tokens: u64,
+    #[serde(deserialize_with = "or_default")]
     cache_write_tokens: u64,
 }
 
@@ -617,6 +674,28 @@ mod tests {
                 observer.feed(chunk);
             }
             assert_eq!(observer.terminal(), Some(Units::from([4, 5, 3, 5])));
+        }
+    }
+
+    #[test]
+    fn reads_streamed_usage_next_to_a_repeated_large_output() {
+        let long = "漢\\n\\\"A".repeat(1024 * 1024 / 8);
+        let events = format!(
+            "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":\
+             {{\"output\":[{{\"result\":\"{long}\"}}],{}}}\n\n",
+            &RESPONSE[1..]
+        );
+        assert!(events.len() > 2 * MAX_BUFFER_BYTES);
+        for seed in 1..=5usize {
+            let mut observer = NativeUsage::new(Surface::Responses, "text/event-stream");
+            let (mut rest, mut n) = (events.as_bytes(), seed);
+            while !rest.is_empty() {
+                n = (n * 7919 + 13) % 65_521;
+                let (chunk, tail) = rest.split_at((n + 1).min(rest.len()));
+                observer.feed(chunk);
+                rest = tail;
+            }
+            assert_eq!(observer.finish(), Some(Units::from([4, 5, 3, 5])));
         }
     }
 
@@ -960,6 +1039,29 @@ mod contract_tests {
                 reported(Surface::Responses, responses.to_string().as_bytes())
             );
             assert_eq!(left.map(|u| u.tokens.input_tokens), expected);
+        }
+        for (surface, body, input) in [
+            (
+                Surface::Messages,
+                r#"{"usage":{"input_tokens":4,"output_tokens":2,"cache_read_input_tokens":null,"cache_creation_input_tokens":null}}"#,
+                4,
+            ),
+            (
+                Surface::Chat,
+                r#"{"usage":{"prompt_tokens":4,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":null,"cache_write_tokens":null}}}"#,
+                4,
+            ),
+            (
+                Surface::Responses,
+                r#"{"usage":{"input_tokens":4,"output_tokens":2,"input_tokens_details":{"cached_tokens":null}}}"#,
+                4,
+            ),
+        ] {
+            let expected = Units::from([input, 0, 0, 2]);
+            assert_eq!(reported(surface, body.as_bytes()), Some(expected));
+            // Only the optional cache counters may be null.
+            let required = body.replace(":4", ":null");
+            assert_eq!(reported(surface, required.as_bytes()), None);
         }
         let good=br#"{"usage":{"input_tokens":1,"output_tokens":3,"cache_creation_input_tokens":9,"cache_creation":{"ephemeral_5m_input_tokens":2,"ephemeral_1h_input_tokens":7},"service_tier":"standard"}}"#;
         let measured = reported(Surface::Messages, good).unwrap();

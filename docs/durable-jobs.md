@@ -20,7 +20,8 @@ svincolo serve --config svincolo.toml
 ```
 
 The gateway initializes the tables at startup. Configure a process supervisor to
-restart it if its database session closes. A database that stops answering turns
+restart it if its database session closes. Startup fails if the database does not
+answer within ten seconds. A database that stops answering turns
 `/readyz` to 503 after ten seconds and ends the process after twenty. TCP
 keepalives and `tcp_user_timeout` are set unless the connection string has its
 own. Startup and runtime errors name the operation with a SQLSTATE or an error
@@ -52,7 +53,8 @@ requests_per_minute = 40
 durable_queue_limit = 20
 ```
 
-The durable queue accepts fully buffered requests. Existing upload and memory
+The durable queue accepts fully buffered requests. Managed Chat requests that
+no worker could send, such as those with tools, are refused before queueing. Existing upload and memory
 limits still apply before acceptance. A zero or omitted upstream queue limit
 selects 100 waiting jobs. The optional caller limit applies per upstream. A full
 queue returns 429 `queue_full`. The message and the `admission_refused` event
@@ -72,7 +74,8 @@ burst and dispatch limits still apply. The shared scheduler applies rolling
 60-second request and estimated token budgets. The token estimate uses one token
 per four request bytes rounded up plus the largest declared output limit times
 n. This approximation is especially coarse for binary uploads and requests
-without output limits. Each retry, provider switch or managed repair consumes
+without output limits. A request estimated above the whole minute's budget
+returns 413 `token_limit`. Each retry, provider switch or managed repair consumes
 another upstream allowance. The caller pays for one request per job. Limits are
 recorded at submission. Workers recheck route revision, caller grants and
 locality before forwarding. Keep policies aligned during rollouts.
@@ -115,10 +118,14 @@ Disconnecting after acceptance leaves work running.
 ## Failure handling
 
 - Queued jobs survive restarts until their deadline. Expired jobs return 429.
+  A gateway that shuts down answers synchronous callers of queued jobs with 503
+  `draining` and `x-svincolo-job-id`. The job stays queued. Fetch its result
+  with that ID, or post again with the same idempotency key.
 - Workers record dispatch before contacting the provider. A lost session before
   that step allows another worker to claim the job. A lost session after that
   step can leave an uncertain outcome. Check provider records before submitting
-  a new key. The result endpoint returns 409 for interrupted jobs. After a
+  a new key. The same applies to a call whose outcome could not be recorded.
+  The result endpoint returns 409 for interrupted jobs. After a
   provider timeout or broken connection it returns the recorded gateway error,
   such as 504 `upstream_timeout`, with `x-svincolo-provider-reached: unknown`.
 - Provider 429 responses halve shared concurrency down to one, once per
@@ -139,6 +146,13 @@ Disconnecting after acceptance leaves work running.
   Set `x-svincolo-no-retry: true` to disable these retries and requeues.
 - Terminal states are completed, failed, expired and uncertain. An interrupted
   HTTP connection cannot survive a restart. Use the job ID or the original key.
+
+The event log names each job by `request_id`, with its caller and upstream:
+`job_requeued` (its worker vanished before sending), `job_uncertain`,
+`job_expired`, `job_retry` with the provider status and delay, and
+`job_fallback` with both providers. Look up the provider records of every
+`job_uncertain`. A wait caused by this gateway's own limits appears as
+`admission_refused`.
 
 With `SVINCOLO_METRICS_FILE`, monitor the shared `svincolo_durable_queued`,
 `running`, `completed`, `failed`, `expired`, `uncertain`, `mean_wait_seconds`,

@@ -178,6 +178,7 @@ pub async fn reload(
     mut inputs: Arc<FileInputs>,
     mut admission: Admission,
     current: &watch::Sender<Arc<Snapshot>>,
+    durable: bool,
     mut signal: ReloadSignal,
 ) {
     let mut status = crate::telemetry::ReloadStatus::new();
@@ -206,8 +207,17 @@ pub async fn reload(
         .await
         .unwrap_or_else(|_| (Err("configuration reader failed".into()), None));
         let previous = Arc::clone(&current.borrow());
-        let (next, loaded) = match candidate {
-            Ok(Some((config, files))) if config.listen == previous.config.listen => (config, files),
+        let accepted = candidate.and_then(|found| {
+            if let Some((config, _)) = &found {
+                if config.listen != previous.config.listen {
+                    return Err("server.listen changes require restart".into());
+                }
+                crate::server::durable::check(config, durable)?;
+            }
+            Ok(found)
+        });
+        let (next, loaded) = match accepted {
+            Ok(Some(found)) => found,
             Ok(None) => {
                 if status.rejected() {
                     status.record(&path, &inputs, generation, None).await;
@@ -215,11 +225,7 @@ pub async fn reload(
                 last_error = None;
                 continue;
             }
-            other => {
-                let error = match other {
-                    Err(error) => error,
-                    _ => "server.listen changes require restart".into(),
-                };
+            Err(error) => {
                 status
                     .record(&path, &inputs, generation, Some((&error, digest)))
                     .await;

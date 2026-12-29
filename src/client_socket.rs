@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     io::{self, IoSlice},
     net::Shutdown,
     pin::Pin,
@@ -8,12 +9,19 @@ use std::{
 };
 
 use futures_util::FutureExt;
-use socket2::SockRef;
+use socket2::{SockRef, TcpKeepalive};
 use tokio::{
     io::{AsyncRead, AsyncWrite, Interest, ReadBuf, Ready},
     net::TcpStream,
-    time::sleep,
+    time::{Sleep, sleep},
 };
+
+/// How long a client may leave a pending answer unread. Same as the idle
+/// limit for provider streams.
+pub const WRITE_STALL: Duration = Duration::from_secs(120);
+const KEEPALIVE: TcpKeepalive = TcpKeepalive::new()
+    .with_time(Duration::from_secs(60))
+    .with_interval(Duration::from_secs(10));
 
 // Hyper owns the I/O. Admission can observe the same socket without reading
 // into the HTTP stream or duplicating its file descriptor.
@@ -22,6 +30,8 @@ pub struct ClientSocket(Arc<TcpStream>);
 
 impl ClientSocket {
     pub fn new(stream: TcpStream) -> Self {
+        // Notice a peer that vanished without closing the connection.
+        let _ = SockRef::from(&stream).set_tcp_keepalive(&KEEPALIVE);
         Self(Arc::new(stream))
     }
 
@@ -65,7 +75,42 @@ fn closed(event: io::Result<Ready>) -> bool {
     event.map_or(true, |ready| ready.is_read_closed() || ready.is_error())
 }
 
-impl AsyncRead for ClientSocket {
+/// Hyper's side of the connection. The provider's answer is read only while
+/// the client accepts it, so no provider timeout fires for a client that
+/// stopped reading. Failing the write frees the slots the request holds.
+pub struct ClientStream {
+    socket: ClientSocket,
+    limit: Duration,
+    stalled: Option<Pin<Box<Sleep>>>,
+}
+
+impl ClientStream {
+    pub fn new(socket: ClientSocket, limit: Duration) -> Self {
+        Self {
+            socket,
+            limit,
+            stalled: None,
+        }
+    }
+
+    fn poll_progress(
+        &mut self,
+        cx: &mut Context<'_>,
+        write: impl Fn(&TcpStream) -> io::Result<usize>,
+    ) -> Poll<io::Result<usize>> {
+        let result = self.socket.poll_write_ready(cx, write);
+        if result.is_ready() {
+            self.stalled = None;
+            return result;
+        }
+        let limit = self.limit;
+        let stalled = self.stalled.get_or_insert_with(|| Box::pin(sleep(limit)));
+        ready!(stalled.as_mut().poll(cx));
+        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl AsyncRead for ClientStream {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -75,8 +120,8 @@ impl AsyncRead for ClientSocket {
             return Poll::Ready(Ok(()));
         }
         loop {
-            ready!(self.0.poll_read_ready(cx))?;
-            match self.0.try_read_buf(buf) {
+            ready!(self.socket.0.poll_read_ready(cx))?;
+            match self.socket.0.try_read_buf(buf) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 result => return Poll::Ready(result.map(|_| ())),
             }
@@ -84,21 +129,21 @@ impl AsyncRead for ClientSocket {
     }
 }
 
-impl AsyncWrite for ClientSocket {
+impl AsyncWrite for ClientStream {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.poll_write_ready(cx, |socket| socket.try_write(buf))
+        self.poll_progress(cx, |socket| socket.try_write(buf))
     }
 
     fn poll_write_vectored(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        self.poll_write_ready(cx, |socket| socket.try_write_vectored(bufs))
+        self.poll_progress(cx, |socket| socket.try_write_vectored(bufs))
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -110,7 +155,7 @@ impl AsyncWrite for ClientSocket {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(SockRef::from(self.0.as_ref()).shutdown(Shutdown::Write))
+        Poll::Ready(SockRef::from(self.socket.0.as_ref()).shutdown(Shutdown::Write))
     }
 }
 
@@ -130,7 +175,7 @@ mod tests {
             .await
             .unwrap();
         let (stream, _) = listener.accept().await.unwrap();
-        let mut socket = ClientSocket::new(stream);
+        let socket = ClientSocket::new(stream);
         let payload = [42; 512];
         peer.write_all(&payload).await.unwrap();
         assert!(
@@ -144,7 +189,54 @@ mod tests {
             .unwrap();
         assert!(socket.is_closed());
         let mut remaining = [0; 512];
-        socket.read_exact(&mut remaining).await.unwrap();
+        ClientStream::new(socket, WRITE_STALL)
+            .read_exact(&mut remaining)
+            .await
+            .unwrap();
         assert_eq!(remaining, payload);
+    }
+
+    #[tokio::test]
+    async fn drops_the_answer_of_a_client_that_stopped_reading_but_not_of_a_slow_one() {
+        use axum::body::{Body, Bytes};
+        use hyper::{server::conn::http1, service::service_fn};
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+
+        const LIMIT: Duration = Duration::from_millis(600);
+        for slow in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            // A small buffer makes every read of the slow client visible.
+            SockRef::from(&stream)
+                .set_send_buffer_size(64 * 1024)
+                .unwrap();
+            let stream = ClientStream::new(ClientSocket::new(stream), LIMIT);
+            let service = service_fn(|_| async {
+                let chunk = Bytes::from_static(&[b'x'; 64 * 1024]);
+                let endless =
+                    futures_util::stream::repeat_with(move || Ok::<_, io::Error>(chunk.clone()));
+                Ok::<_, Infallible>(hyper::Response::new(Body::from_stream(endless)))
+            });
+            // The connection owns the answer and with it every slot.
+            let mut connection =
+                tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(stream), service));
+            client
+                .write_all(b"GET / HTTP/1.1\r\nhost: test\r\n\r\n")
+                .await
+                .unwrap();
+            if slow {
+                let mut buffer = vec![0; 512 * 1024];
+                for _ in 0..10 {
+                    client.read_exact(&mut buffer).await.unwrap();
+                    assert!(timeout(LIMIT / 3, &mut connection).await.is_err());
+                }
+            }
+            let ended = timeout(LIMIT * 5, connection).await.unwrap().unwrap();
+            assert!(ended.is_err());
+        }
     }
 }

@@ -183,6 +183,34 @@ class RuntimePolicy(unittest.TestCase):
             self.assertEqual([row["outcome"] for row in events if row["event"] == "response_end"],
                              ["protocol_error", "complete"])
 
+    def test_reload_refuses_settings_that_need_a_database(self):
+        for setting, place in [("tokens_per_minute=1000", 'key_file="provider.key"'),
+                               ('chat_fallbacks={strict="reserve"}', "grace_s=2")]:
+            with self.subTest(setting), router() as (call, _, folder, proc, mock):
+                config = folder / "test.toml"
+                path = folder / "status.json"
+                wait_for(path.is_file)
+                backup = f'''
+[[upstream]]
+name="backup"
+kind="openai_compatible"
+managed_profile="prompt"
+base_url="http://127.0.0.1:{mock.server_port}/v1"
+[[route]]
+name="reserve"
+upstream="backup"
+locality="local"
+surfaces={{chat="managed"}}
+'''
+                config.write_text(config.read_text().replace(place, f"{place}\n{setting}", 1) + backup)
+                proc.send_signal(signal.SIGHUP)
+                wait_for(lambda: json.loads(path.read_text())["rejection_reason"])
+                status = json.loads(path.read_text())
+                self.assertEqual(status["rejection_reason"],
+                                 setting.split("=")[0] + " requires SVINCOLO_DATABASE_URL")
+                self.assertEqual(status["generation"], 1)
+                self.assertEqual(call()[0], 200)
+
     def test_deadline_and_retry_budget(self):
         with router(on_call=lambda: time.sleep(.35)) as (call, calls, *rest):
             status, _, headers = call(headers={"x-svincolo-timeout-ms": "120"})

@@ -19,14 +19,18 @@ impl Store {
         actor: &str,
         path: &str,
         sync: bool,
+        drain: &watch::Receiver<bool>,
     ) -> Response {
         let (id, result) = path
             .strip_suffix("/result")
             .map_or((path, sync), |id| (id, true));
-        let mut response = self
-            .read(actor, id, result, sync)
-            .await
-            .unwrap_or_else(|f| Metadata::new().error(f));
+        let mut meta = Metadata::new();
+        let mut response = match self.read(actor, id, result, sync, drain, &mut meta).await {
+            Ok(response) => response,
+            // Reading a recorded outcome refuses no request.
+            Err(f) if !sync && meta.id == id => meta.describe(f, None),
+            Err(f) => meta.error(f),
+        };
         response.headers_mut().insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, no-store"),
@@ -44,6 +48,8 @@ impl Store {
         id: &str,
         result: bool,
         sync: bool,
+        drain: &watch::Receiver<bool>,
+        meta: &mut Metadata<'_>,
     ) -> Result<Response, Fault> {
         let progress = self.progress(id);
         loop {
@@ -55,6 +61,8 @@ impl Store {
                 .await
                 .map_err(db_fault("result"))?
                 .ok_or(Fault::local(404, "unknown_job", "Job unavailable."))?;
+            // The job's log lines carry its ID, so its errors do too.
+            meta.id = id.to_owned();
             let state: &str = row.get(0);
             let pending = matches!(state, "queued" | "running");
             let status: Option<i32> = row.get(1);
@@ -77,6 +85,11 @@ impl Store {
                 r.headers_mut()
                     .insert(header::LOCATION, location.parse().unwrap());
                 return Ok(r);
+            }
+            // This process claims no more jobs and may be the only one. The job
+            // stays queued, and the caller can resume with its ID.
+            if state == "queued" && *drain.borrow() {
+                return Err(DRAINING);
             }
             let fields: Option<Fields> = row
                 .get::<_, Option<&str>>(2)

@@ -72,6 +72,11 @@ class Gateway(unittest.TestCase):
     def errors(self):
         return (self.root / "errors").read_text()
 
+    def logged(self, kind, job=None):
+        rows = [json.loads(line) for line in (self.root / "events").read_text().splitlines(keepends=True)
+                if line.endswith("\n")]
+        return [row for row in rows if row["event"] == kind and job in (None, row["request_id"])]
+
     def eventually(self, check, seconds=5):
         end = time.monotonic() + seconds
         while not (result := check()):
@@ -193,9 +198,26 @@ durable_queue_limit = 1
         self.assertEqual(post(port, "changed", "two")[0], 409)
         self.assertEqual(post(port, "pending", "two")[2]["Location"], path)
         self.assertEqual(post(port, "overflow", "extra")[0], 429)
-        self.assertEqual(post(port, "x" * 45000, "oversize", actor="bob")[0], 429)
-        self.assertEqual(post(port, "expire", "short", True, actor="bob",
-                              **{"x-svincolo-max-wait-ms": "50"})[0], 429)
+        status, body, headers = post(port, "x" * 45000, "oversize", actor="bob")
+        self.assertEqual((status, json.loads(body)["error"]["code"]), (413, "token_limit"))
+        self.assertIn("tokens_per_minute", json.loads(body)["error"]["message"])
+        self.assertNotIn("Retry-After", headers)
+        status, _, expired = post(port, "expire", "short", True, actor="bob",
+                                  **{"x-svincolo-max-wait-ms": "50"})
+        self.assertEqual(status, 429)
+        expired = expired["x-svincolo-job-id"]
+        self.assertEqual(len(self.logged("job_expired", expired)), 1)
+
+        def rejections():
+            time.sleep(1.5)
+            text = (root / "metrics").read_text()
+            return int(text.split("svincolo_rejections_total ")[1].split()[0])
+        before = rejections()
+        for _ in range(5):
+            status, _, headers = request(port, f"/v1/jobs/{expired}/result", actor="bob")
+            self.assertEqual((status, headers["x-svincolo-request-id"]), (429, expired))
+        self.assertEqual(rejections(), before)
+        self.assertEqual(len(self.logged("admission_refused", expired)), 1)
         process.kill()
         process.wait()
         gate.set()
@@ -205,6 +227,9 @@ durable_queue_limit = 1
         self.assertEqual((status, json.loads(body)), (200, {"value": "pending"}))
         self.assertEqual(request(port, path + "/result")[1], body)
         self.assertEqual(request(port, first["Location"] + "/result")[0], 409)
+        lost = self.logged("job_uncertain")
+        self.assertEqual([row["request_id"] for row in lost], [first["x-svincolo-job-id"]])
+        self.assertEqual((lost[0]["caller"], lost[0]["upstream"]), ("alice" + tag, "mock" + tag))
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             results = list(pool.map(lambda p: post(p, "race", "race", True),
                                     [port, other] * 4))
@@ -225,6 +250,10 @@ durable_queue_limit = 1
                 break
             time.sleep(.02)
         self.assertCountEqual(attempt_ids, [job, job + "-2"])
+        for kind in ["destination", "response_end"]:
+            self.assertCountEqual([row["dispatch_id"] for row in self.logged(kind, job)], attempt_ids)
+        retry, = self.logged("job_retry", job)
+        self.assertEqual((retry["attempts"], retry["status"], retry["delay_s"]), (1, 429, 1))
         self.assertEqual(calls, ["hold", "pending", "race", "throttle", "throttle"])
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
         self.addCleanup(conn.close)
@@ -273,6 +302,9 @@ durable_queue_limit = 1
             self.assertEqual(result["x-svincolo-route"], "low")
             self.assertEqual(result["x-svincolo-upstream-model"], "reserve")
             self.assertEqual(result["x-svincolo-fallback"], "true")
+            switch, = self.logged("job_fallback", result["x-svincolo-job-id"])
+            self.assertEqual((switch["provider"], switch["fallback_provider"]),
+                             ("mock" + tag, "backup" + tag))
             self.assertEqual(chat(code, **key)[1], body)
             self.assertEqual(calls, [])
 
@@ -534,6 +566,65 @@ key_file = "{name}"
         self.assertIn(int(refused[2]["Retry-After"]), range(10, 21))
         self.assertLess(time.monotonic() - begin, 1)
 
+    def test_unsendable_managed_requests_never_queue(self):
+        port, _ = self.launch(self.config("max_concurrent = 1"))
+        self.script = {"hold": [(200, 3, {})]}
+        background = {"Prefer": "respond-async"}
+        self.post(port, "hold", **background)
+        self.eventually(lambda: "hold" in self.calls)
+        jobs = f"SELECT count(*) FROM sv_jobs WHERE upstream='main{self.tag}'"
+        messages = [{"role": "user", "content": "hello"}]
+        begin = time.monotonic()
+        for fields, headers, expected in [
+                ({"tools": []}, {}, (404, "capability_unavailable")),
+                ({"tools": []}, background, (404, "capability_unavailable")),
+                ({"max_tokens": 0}, background, (415, "unsupported_content")),
+                ({}, {"x-svincolo-no-retry": "maybe"}, (415, "unsupported_content"))]:
+            body = json.dumps({"model": "low", "messages": messages, **fields})
+            self.assertEqual(self.code(self.request(port, "/v1/chat/completions", body, **headers)), expected)
+        self.assertLess(time.monotonic() - begin, 1)
+        self.assertEqual(self.sql(jobs), "1")
+
+    def test_drain_releases_callers_of_queued_jobs(self):
+        port, process = self.launch(self.config("max_concurrent = 1"))
+        self.script = {"hold": [(200, 3, {})]}
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            running = pool.submit(self.post, port, "hold")
+            self.eventually(lambda: "hold" in self.calls)
+            queued = pool.submit(self.post, port, "queued")
+            self.eventually(lambda: self.sql(
+                f"SELECT count(*) FROM sv_jobs WHERE state='queued' AND upstream='main{self.tag}'") == "1")
+            begin = time.monotonic()
+            process.send_signal(signal.SIGTERM)
+            refused = queued.result()
+            self.assertLess(time.monotonic() - begin, 1)
+            self.assertEqual(self.code(refused), (503, "draining"))
+            self.assertEqual(running.result()[0], 200)
+        self.assertEqual(process.wait(5), 0)
+        port, _ = self.launch(self.config("max_concurrent = 1"))
+        path = "/v1/jobs/" + refused[2]["x-svincolo-job-id"]
+        self.eventually(lambda: json.loads(self.request(port, path)[1])["state"] == "completed")
+
+    def test_jobs_without_a_task_release_their_slot(self):
+        port, _ = self.launch(self.config("max_concurrent = 1"))
+        first = self.post(port, "first")[2]["x-svincolo-job-id"]
+        self.eventually(lambda: self.sql(f"SELECT state FROM sv_jobs WHERE id='{first}'") == "completed")
+        orphan = f"orphan-{self.tag}"
+        columns = "actor,fingerprint,upstream,model,deadline,promote,concurrency,actor_cap,tokens,worker,session_start"
+        self.sql(f"""INSERT INTO sv_jobs(id,state,sent,{columns})
+            SELECT '{orphan}','running',true,{columns} FROM sv_jobs WHERE id='{first}'""")
+        self.assertEqual(self.post(port, "next")[0], 200)
+        self.assertEqual(self.sql(f"SELECT state FROM sv_jobs WHERE id='{orphan}'"), "uncertain")
+        self.assertEqual(len(self.logged("job_uncertain", orphan)), 1)
+
+        # A call that cannot record its answer ends as uncertain too.
+        broken = self.trigger("UPDATE", "IF NEW.status IS NOT NULL AND NEW.state='running' "
+                              "THEN RAISE EXCEPTION 'blocked'; END IF;")
+        result = self.post(port, "lost")
+        self.assertEqual(self.code(result), (409, "outcome_unknown"))
+        self.sql(broken)
+        self.assertEqual(self.post(port, "after")[0], 200)
+
     def test_timeouts_and_mapping_changes_keep_the_recorded_answer(self):
         port, process = self.launch(self.config("request_timeout_ms = 200"))
         self.script = {"slow": [(200, .6, {})] * 10}
@@ -603,6 +694,23 @@ key_file = "{name}"
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(expected, result.stderr)
             self.assertNotIn("hidden", result.stderr)
+
+        # A server that accepts connections and never answers.
+        with socket.create_server(("127.0.0.1", 0)) as silent:
+            url = f"host=127.0.0.1 port={silent.getsockname()[1]} user=someone"
+            for stop in [True, False]:
+                begin = time.monotonic()
+                process = subprocess.Popen(command(config), stderr=subprocess.PIPE, text=True,
+                                           env=dict(os.environ, SVINCOLO_DATABASE_URL=url))
+                self.addCleanup(process.kill)
+                with silent.accept()[0]:
+                    if stop:
+                        process.terminate()
+                    errors = process.communicate(timeout=15)[1]
+                elapsed = time.monotonic() - begin
+                self.assertEqual(process.returncode == 0, stop, errors)
+                self.assertIn("stopped before" if stop else "did not answer within 10 seconds", errors)
+                self.assertTrue(elapsed < 5 if stop else 9 < elapsed < 12, elapsed)
 
         def session(port):
             job = self.post(port, "session")[2]["x-svincolo-job-id"]

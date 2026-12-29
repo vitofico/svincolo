@@ -31,6 +31,33 @@
   answering. Database errors name the operation and cause. New gauges show the
   oldest queued job, failures, completions and the shared throttle. No schema
   or configuration change.
+- Restarts no longer wait for synchronous callers of queued jobs. They receive
+  503 `draining` with the job ID, and the job stays queued.
+- Invalid Managed Chat requests are refused before they take a queue place. A
+  request larger than the whole token budget returns 413 `token_limit` instead
+  of 429, without Retry-After.
+- A job whose outcome could not be recorded no longer holds its slot until a
+  restart. New `job_uncertain`, `job_expired`, `job_requeued`, `job_retry` and
+  `job_fallback` events name the affected jobs.
+- Errors of a stored job carry its ID as `x-svincolo-request-id`, and polling
+  one no longer raises the rejection count.
+- Startup fails after ten seconds without an answer from the database and stops
+  on SIGTERM. Reloads that need a database are rejected when it is not open.
+
+### Managed chat, usage records and connections
+
+- Managed Chat sends schemas with the caller's property order, so reasoning
+  fields placed first are generated first. Structured answers keep the
+  provider's order. Route and capability revisions do not change.
+- Null message fields such as `refusal` are ignored, so an answer can be
+  replayed as history. Missing or null cache counters no longer discard an
+  answer or its usage. A stalled answer returns 504 `upstream_timeout`.
+- Usage is read from streamed Responses with large outputs, and flat-rate
+  images with escaped URLs are counted. Spending that was unknown before can
+  now count toward caps. `observation_skipped` names more causes of unknown
+  usage. `destination` and `response_end` have a new `dispatch_id`.
+- A caller waiting for its own limit no longer keeps others from free upstream
+  slots. A client that accepts no data for 120 seconds is disconnected.
 
 ### Operator migration
 

@@ -31,7 +31,7 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use uuid::Uuid;
 
 use crate::{
-    client_socket::ClientSocket,
+    client_socket::{ClientSocket, ClientStream, WRITE_STALL},
     config::{Caller, Config, FileInputs, Locality, OverLimit, Priority, Route, Surface},
     managed,
     model::{Model, ModelError, read_model, read_model_prefix},
@@ -81,7 +81,16 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
         ShutdownSignals::new().map_err(|error| format!("signal setup failed: {error}"))?;
     let reload_signal =
         ReloadSignal::new().map_err(|error| format!("reload signal setup failed: {error}"))?;
-    let store = durable::Store::open(&config).await?;
+    // A database that is never reached must not keep the process from ending.
+    let store = tokio::select! {
+        opened = tokio::time::timeout(DATABASE_TIMEOUT, durable::Store::open(&config)) => {
+            opened.map_err(|_| "durable database did not answer within 10 seconds")??
+        },
+        () = signals.recv() => {
+            eprintln!("svincolo: stopped before the durable database was open");
+            return Ok(());
+        },
+    };
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|error| format!("bind failed: {error}"))?;
@@ -139,7 +148,7 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
         } => return Err("durable database session lost; restart required".into()),
         () = &mut server => return Ok(()),
         () = signals.recv() => {},
-        () = state::reload(path, Arc::new(inputs), admission, &app.current, reload_signal) => unreachable!(),
+        () = state::reload(path, Arc::new(inputs), admission, &app.current, app.store.is_some(), reload_signal) => unreachable!(),
     }
     let drain_started = Instant::now();
     app.draining.send_replace(true);
@@ -179,6 +188,7 @@ pub async fn serve(config: Config, path: PathBuf, inputs: FileInputs) -> Result<
     }
 }
 
+const DATABASE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn serve_connections(
@@ -207,8 +217,8 @@ async fn serve_connections(
 }
 
 async fn serve_connection(stream: TcpStream, app: Arc<App>, shutdown: CancellationToken) {
-    let stream = ClientSocket::new(stream);
-    let peer = stream.clone();
+    let peer = ClientSocket::new(stream);
+    let stream = ClientStream::new(peer.clone(), WRITE_STALL);
     let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
         let app = Arc::clone(&app);
         let peer = peer.clone();
@@ -296,7 +306,7 @@ async fn dispatch(
         else {
             return meta.error(durable::AUTH);
         };
-        return store.get(&caller.name, &path[9..], false).await;
+        return store.get(&caller.name, &path[9..], false, &drain).await;
     }
     let (surface, discover) = match (request.method(), path) {
         (&Method::POST, "/v1/chat/completions") => (Surface::Chat, false),
@@ -706,9 +716,7 @@ async fn dispatch(
     if *drain.borrow() {
         return meta.error(DRAINING);
     }
-    if app.store.is_none() && route.upstream.tokens_per_minute.is_some() {
-        return meta.error(durable::OFFLINE);
-    }
+    let settings = route.managed.as_ref().filter(|_| surface == Surface::Chat);
     if submitting {
         let wait_limit = route
             .upstream
@@ -718,6 +726,23 @@ async fn dispatch(
             Ok(p) => p,
             Err(f) => return meta.error(f),
         };
+        // Refuse what no worker could send before it takes a queue place. The
+        // worker prepares the request again, so a full budget only skips this.
+        if let Some(settings) = settings {
+            if let Err(fault) = retry_preference(headers) {
+                return meta.error(fault);
+            }
+            let working = app.budget.reserve(
+                managed::WORK_RESERVATION as usize,
+                config.max_buffered_bytes,
+            );
+            if working.is_some()
+                && let Err(error) = managed::prepare(&body, &route.upstream_model, settings)
+            {
+                let details = managed::error_details(&error);
+                return meta.error_with_details(error.into(), details);
+            }
+        }
         let submission = durable::Submission {
             parts: &parts,
             body: &body,
@@ -744,7 +769,7 @@ async fn dispatch(
         drop(body);
         drop(slots);
         return match receipt {
-            Ok((id, actor, asynchronous)) => store.get(&actor, &id, !asynchronous).await,
+            Ok((id, actor, asynchronous)) => store.get(&actor, &id, !asynchronous, &drain).await,
             Err(f) => meta.error(f),
         };
     }
@@ -761,7 +786,6 @@ async fn dispatch(
             };
         admission_for(route, slots, priority, wait_ms)
     };
-    let settings = route.managed.as_ref().filter(|_| surface == Surface::Chat);
     admission.wait.bytes =
         retained_bytes + settings.map_or(0, |_| managed::WORK_RESERVATION as usize);
     let mut working = None;
@@ -801,16 +825,9 @@ async fn dispatch(
     });
     let dispatch = async {
         if let Some(settings) = settings {
-            let no_retry = match single_header(headers, "x-svincolo-no-retry") {
-                Ok(None | Some(b"false")) => false,
-                Ok(Some(b"true")) => true,
-                _ => {
-                    return meta.error(Fault::local(
-                        415,
-                        "unsupported_content",
-                        "Invalid retry preference.",
-                    ));
-                }
+            let no_retry = match retry_preference(headers) {
+                Ok(no_retry) => no_retry,
+                Err(fault) => return meta.error(fault),
             };
             let Some(permit) = app.budget.reserve(
                 managed::WORK_RESERVATION as usize,
@@ -910,6 +927,7 @@ async fn dispatch(
             "event": "destination",
             "stage": "response_head",
             "request_id": meta.id,
+            "dispatch_id": request_id,
             "caller": caller.map_or("anonymous", |caller| caller.name.as_str()),
             "route": model.name,
             "route_revision": route.revision,
@@ -942,6 +960,7 @@ async fn dispatch(
             cloud_cancel: cloud.map(|token| Box::pin(token.clone().cancelled_owned())),
             completion: crate::telemetry::Completion::new(
                 meta.id,
+                request_id,
                 expected,
                 started,
                 meta.attempts > 0,
@@ -1191,6 +1210,18 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a [u
         Err(())
     } else {
         Ok(first)
+    }
+}
+
+fn retry_preference(headers: &HeaderMap) -> Result<bool, Fault> {
+    match single_header(headers, "x-svincolo-no-retry") {
+        Ok(None | Some(b"false")) => Ok(false),
+        Ok(Some(b"true")) => Ok(true),
+        _ => Err(Fault::local(
+            415,
+            "unsupported_content",
+            "Invalid retry preference.",
+        )),
     }
 }
 
@@ -1600,6 +1631,11 @@ impl Metadata<'_> {
             let event = serde_json::json!({"event":"admission_refused","request_id":self.id,"reason":fault.code,"constraint":constraint,"attempts":self.attempts});
             crate::output::diagnostic(event);
         }
+        self.describe(fault, details)
+    }
+
+    /// Writes the error without counting a refused request.
+    fn describe(&self, fault: Fault, details: Option<serde_json::Value>) -> Response {
         let kind = match fault.status {
             401 => "authentication_error",
             402 => "billing_error",

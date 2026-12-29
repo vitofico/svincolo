@@ -626,6 +626,20 @@ async fn cancelled_managed_request_records_unknown_attempt() {
 }
 
 #[tokio::test]
+async fn managed_answer_that_stalls_after_its_head_is_a_timeout() {
+    let fixture = Fixture::start(Reply::Stream(Arc::new(Notify::new())), None).await;
+    let response = managed_chat(&fixture, "openai-managed", closed_schema())
+        .header("x-svincolo-timeout-ms", "300")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(response.headers()["x-svincolo-provider-reached"], "true");
+    let error = response_json(response).await;
+    assert_eq!(error["error"]["code"], "upstream_timeout");
+}
+
+#[tokio::test]
 async fn managed_native_translates_and_repairs_with_original_schema() {
     let mut fixture = Fixture::start(
         script([
@@ -1001,7 +1015,7 @@ async fn managed_openai_makes_optional_fields_nullable_and_restores_the_original
     let schema = &format["schema"];
     assert_eq!(
         schema["required"],
-        json!(["items", "optional_number", "required_null"])
+        json!(["items", "required_null", "optional_number"])
     );
     assert_eq!(
         schema["properties"]["optional_number"]["anyOf"],

@@ -6,12 +6,14 @@ use answer::Answer;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
-    body::{Body, to_bytes},
+    body::{Body, Bytes},
     http::StatusCode,
     response::Response,
 };
+use futures_util::StreamExt;
 use jsonschema::{PatternOptions, Validator};
 use serde_json::{Map, Value, json};
+use tokio::time::Instant;
 
 use crate::{
     config::{ManagedDialect, ManagedSettings, StructuredMode},
@@ -130,6 +132,16 @@ pub fn prepare(body: &[u8], model: &str, settings: &ManagedSettings) -> Result<P
     }
     input.remove("model");
     let validation = parse_format(input.remove("response_format"))?;
+    // SDKs replay the router's own answers, which carry refusal: null.
+    for message in input
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        message.retain(|_, value| !value.is_null());
+    }
     let dialect = settings.dialect;
     let native_schema = if settings.structured_modes.contains(&StructuredMode::Native)
         && let Validation::Schema { original, .. } = &validation
@@ -531,9 +543,7 @@ impl Prepared {
                         StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
                     )
                 {
-                    let body = to_bytes(body, MAX_BODY_BYTES)
-                        .await
-                        .map_err(|_| protocol())?;
+                    let body = read_answer(body, target.deadline).await?;
                     report.record_usage(self.dialect, &body);
                     if format_refusal(self.dialect, &body) {
                         mode_index += 1;
@@ -544,9 +554,7 @@ impl Prepared {
                 return Ok(Response::from_parts(parts, body));
             }
 
-            let raw = to_bytes(body, MAX_BODY_BYTES)
-                .await
-                .map_err(|_| protocol())?;
+            let raw = read_answer(body, target.deadline).await?;
             report.record_usage(self.dialect, &raw);
             let answer = Answer::decode(self.dialect, &raw)?;
             usage.add(answer.usage);
@@ -662,6 +670,28 @@ impl Prepared {
             "Your previous answer failed output validation. Correct this problem and return only valid JSON. Validation problem: {}", problem
         )}));
     }
+}
+
+async fn read_answer(body: Body, deadline: Instant) -> Result<Bytes, Failure> {
+    let mut body = body.into_data_stream();
+    let mut answer = Vec::new();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|_| {
+            if Instant::now() >= deadline {
+                Failure::timeout("true")
+            } else {
+                protocol()
+            }
+        })?;
+        if chunk.len() > MAX_BODY_BYTES - answer.len() {
+            return Err(Failure {
+                message: "The provider answer exceeds the 1 MiB limit for managed chat.",
+                ..protocol()
+            });
+        }
+        answer.extend_from_slice(&chunk);
+    }
+    Ok(answer.into())
 }
 
 impl Validation {
@@ -918,6 +948,109 @@ mod request_contract {
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
         request.to_string().into_bytes()
+    }
+
+    const DIALECTS: [ManagedDialect; 4] = [
+        ManagedDialect::Openai,
+        ManagedDialect::Anthropic,
+        ManagedDialect::Ollama,
+        ManagedDialect::Compatible,
+    ];
+
+    #[tokio::test]
+    async fn own_answers_are_accepted_as_conversation_history() {
+        let raw = br#"{"id":"chat","model":"model","choices":[
+            {"finish_reason":"stop","message":{"content":"ok"}}]}"#;
+        let answer = Answer::decode(ManagedDialect::Openai, raw).ok().unwrap();
+        let response = answer.response(Some("ok"), answer.usage, &Default::default());
+        let body = read_answer(response.into_body(), Instant::now()).await;
+        let answer: Value = serde_json::from_slice(&body.ok().unwrap()).unwrap();
+        let mut replayed = answer["choices"][0]["message"].clone();
+        assert_eq!(replayed["refusal"], Value::Null);
+        replayed["tool_calls"] = Value::Null;
+        for dialect in DIALECTS {
+            let settings = ManagedSettings {
+                dialect,
+                ..settings()
+            };
+            let history = |message: &Value| {
+                input(json!({"messages":[{"role":"user","content":"hello"}, message]}))
+            };
+            let prepared = prepare(&history(&replayed), "pin", &settings).ok().unwrap();
+            assert_eq!(
+                prepared.request["messages"][1],
+                json!({"role":"assistant","content":"ok"})
+            );
+            let mut tools = replayed.clone();
+            tools["tool_calls"] = json!([]);
+            assert!(prepare(&history(&tools), "pin", &settings).is_err());
+        }
+    }
+
+    #[test]
+    fn schemas_keep_the_callers_property_order() {
+        let body = input(
+            json!({"response_format":{"type":"json_schema","json_schema":{"schema":{
+            "type":"object","additionalProperties":false,"required":["reasoning","answer"],
+            "properties":{"reasoning":{"type":"string"},"answer":{"type":"string"}}}}}}),
+        );
+        for dialect in DIALECTS {
+            let settings = ManagedSettings {
+                dialect,
+                ..settings()
+            };
+            let prepared = prepare(&body, "pin", &settings).ok().unwrap();
+            for mode in prepared.modes.clone() {
+                let encoded = prepared.encode(mode).ok().unwrap();
+                let text = std::str::from_utf8(encoded.body.as_bytes().unwrap()).unwrap();
+                let text = text.replace('\\', "");
+                let place = |name: &str| text.find(name).unwrap();
+                assert!(place("\"reasoning\":{") < place("\"answer\":{"));
+                assert!(text.contains(r#"["reasoning","answer"]"#), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_or_null_usage_details_do_not_discard_an_answer() {
+        for details in [
+            json!({}),
+            json!({"audio_tokens":0}),
+            json!({"cached_tokens":null}),
+            Value::Null,
+        ] {
+            let raw = json!({"id":"chat","model":"model",
+                "choices":[{"finish_reason":"stop","message":{"content":"ok"}}],
+                "usage":{"prompt_tokens":5,"completion_tokens":2,"prompt_tokens_details":details}});
+            let answer = Answer::decode(ManagedDialect::Openai, raw.to_string().as_bytes());
+            let answer = answer.ok().unwrap();
+            assert_eq!(answer.text, "ok");
+            assert_eq!(answer.usage, Units::from([5, 0, 0, 2]).tokens);
+        }
+        for (usage, expected) in [
+            (
+                json!({"input_tokens":5,"output_tokens":2,"cache_read_input_tokens":null,"cache_creation_input_tokens":null}),
+                [5, 0, 0, 2],
+            ),
+            (Value::Null, [0; 4]),
+        ] {
+            let raw = json!({"id":"message","model":"model","stop_reason":"end_turn",
+                "content":[{"type":"text","text":"ok"}],"usage":usage});
+            let answer = Answer::decode(ManagedDialect::Anthropic, raw.to_string().as_bytes());
+            let answer = answer.ok().unwrap();
+            assert_eq!(answer.text, "ok");
+            assert_eq!(answer.usage, Units::from(expected).tokens);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_answer_names_the_limit() {
+        let body = Body::from(vec![b' '; MAX_BODY_BYTES + 1]);
+        let failure = read_answer(body, Instant::now()).await.err().unwrap();
+        assert_eq!(failure.code, "upstream_protocol_error");
+        assert!(failure.message.contains("1 MiB"));
+        let body = Body::from(vec![b' '; MAX_BODY_BYTES]);
+        assert!(read_answer(body, Instant::now()).await.is_ok());
     }
 
     #[test]

@@ -291,6 +291,9 @@ impl NativeUsageEvent {
             if self.surface == Surface::Images && self.usage.is_none() {
                 self.image.count = observer.image_count();
             }
+            if self.usage.is_none() && !self.complete_transcript && self.image.count.is_none() {
+                self.unobserved = Some(observer.reason(true));
+            }
         }
     }
 
@@ -319,7 +322,12 @@ impl NativeUsageEvent {
                 event["image_quality"] = quality.into();
             }
         }
-        if let Some(reason) = self.unobserved {
+        // Only a body that was cut still has its observer here.
+        let unfinished = self.observer.as_ref().filter(|_| known == 0);
+        if let Some(reason) = self
+            .unobserved
+            .or_else(|| unfinished.map(|(observer, _)| observer.reason(false)))
+        {
             event["observation_skipped"] = reason.into();
         }
         (event, known)
@@ -425,6 +433,9 @@ mod tests {
                 Some(2),
                 0,
             ),
+            (r#"{"data":[{"url":"u?a=1\u0026b=2"}]}"#, Some(1), 0),
+            (r#"{"data":[{"url":"https:\/\/u"}]}"#, Some(1), 0),
+            (r#"{"data":[{"url":"","b64_json":null}]}"#, None, 0),
             (r#"{"data":[{"url":"url-1"},{}]}"#, None, 0),
             (
                 r#"{"data":[{"url":"url-1"}],"usage":{"input_tokens":5,"output_tokens":6}}"#,
@@ -441,11 +452,54 @@ mod tests {
             let (logged, n) = event.event();
             assert_eq!(logged["image_count"], json!(count));
             assert_eq!(n, known);
+            assert_eq!(
+                logged.get("observation_skipped").is_none(),
+                count.is_some() || known == 1
+            );
             if count.is_some() {
                 assert_eq!(logged["image_size"], "1024x1536");
                 assert_eq!(logged["image_quality"], "high");
             }
             assert!(!logged.to_string().contains("do-not-log"));
+        }
+    }
+
+    #[test]
+    fn names_why_an_inspected_answer_has_no_usage() {
+        let large = format!(r#"{{"output":[{}0]}}"#, "0,".repeat(300 * 1024));
+        let reason = |kind: &str, data: &str, ended: bool| {
+            let response = Response::builder()
+                .header("content-type", kind)
+                .body(Body::empty())
+                .unwrap();
+            let mut event = NativeUsageEvent::new(identity(), Surface::Chat, None);
+            event.observe(&response, &Arc::new(Capacity::default()), 8 * 1024 * 1024);
+            event.feed(data.as_bytes());
+            if ended {
+                event.finish();
+            }
+            event.event().0["observation_skipped"].clone()
+        };
+        const JSON: &str = "application/json";
+        const SSE: &str = "text/event-stream";
+        let good = r#"{"usage":{"prompt_tokens":3,"completion_tokens":5}}"#;
+        let bad = r#"{"usage":{"prompt_tokens":3}}"#;
+        let none = r#"{"usage":null}"#;
+        let stream = |chunk: &str| format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        for (kind, data, ended, expected) in [
+            (JSON, good, true, Value::Null),
+            (JSON, bad, true, "invalid_usage".into()),
+            (JSON, none, true, "not_reported".into()),
+            (JSON, &large, true, "too_large".into()),
+            (JSON, &good[..9], false, "incomplete_stream".into()),
+            (SSE, &stream(good), true, Value::Null),
+            (SSE, &stream(bad), true, "invalid_usage".into()),
+            (SSE, &stream(none), true, "not_reported".into()),
+            (SSE, &stream(&large), true, "too_large".into()),
+            (SSE, "data: {}\n\n", true, "incomplete_stream".into()),
+        ] {
+            let shown = &data[..data.len().min(60)];
+            assert_eq!(reason(kind, data, ended), expected, "{kind} {shown}");
         }
     }
 }

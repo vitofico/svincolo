@@ -24,7 +24,8 @@ It also limits the total lifetime of a streaming response. Without that header,
 a successful upstream SSE or NDJSON stream keeps its 120-second idle timeout.
 An upload has its own 30-second input limit. A shorter route timeout can expire
 before the model is known. Backpressure from a downstream reader can delay when
-a body timeout is observed.
+a body timeout is observed. A client that accepts no data for 120 seconds while
+an answer is waiting is disconnected, which frees its slots.
 
 Keep `x-svincolo-no-retry: true` for operations that must not repeat. A local
 refusal before sending releases pending rate credit. After an attempt starts,
@@ -85,6 +86,8 @@ The generation starts again at process startup. A digest identifies TOML
 content and does not attest to credential freshness. A status file can outlive
 its writer. Check process health and timestamps. Rejected reloads preserve
 the prior configuration. A signal or the next poll retries rejected inputs.
+The database is opened only at startup. A reload that adds `tokens_per_minute`
+or `chat_fallbacks` without it, or removes every caller with it, is rejected.
 
 With buffered logging the gateway reserves a usage record before allowing
 dispatch. On saturation, new calls receive 503 `accounting_backpressure`.
@@ -104,8 +107,11 @@ The shutdown event distinguishes normal drain, second signal and grace expiry.
 Set the supervisor's grace above drain delay plus router grace.
 
 For upstreams labeled `provider = "openai"` (or named `openai` by default),
-look for `openai_error` on stdout. Join on `request_id` with `destination`
-for the route, model and final outcome. Each HTTP error with a completed
+look for `openai_error` on stdout. Join its `request_id` with the `dispatch_id`
+of `destination` for the route, model and final outcome. Usage records carry
+the same value as `request_id`. It differs from the public `request_id` of
+`destination` and `response_end` only for repeated dispatches of a durable job,
+which append the attempt number. Each HTTP error with a completed
 error-body read has its own one-based `attempt`, including intermediate
 format refusals. Router refusals and transport failures are separate.
 
@@ -121,6 +127,19 @@ trace the exact request. Numeric retry delays (`retry_after_s`,
 `retry_after_ms`), boolean `should_retry`, and request and token limits
 and remaining counts reflect the response headers. A missing counter
 does not establish that capacity was available.
+
+A `native_usage` record without known usage or an image count names the cause
+in `observation_skipped`:
+
+| Value | Cause |
+|---|---|
+| `provider_status` | The provider returned an error. |
+| `content_encoding`, `format_or_length` | The answer is compressed or in a form that is not inspected. |
+| `observation_budget` | Too many answers were inspected at once. |
+| `too_large` | The answer outgrew the inspection buffer. |
+| `length_mismatch`, `incomplete_stream` | The answer ended early or did not match its declared length. |
+| `invalid_usage` | The usage block was malformed or inconsistent. |
+| `not_reported` | The answer was complete but had no usage. For Chat streams, clients must set `stream_options.include_usage`. |
 
 Upgrade the usage collector before the router. If the router must roll back,
 keep the v2-aware collector running so that replay can still classify newer

@@ -1,5 +1,7 @@
 use super::{MAX_BUFFER_BYTES, RawValue, append};
 
+pub(super) const VECTOR_LIMIT: usize = MAX_BUFFER_BYTES * 2;
+
 /// Collapse complete JSON number arrays in embedding results. The outer JSON,
 /// including the usage object and every bracket, is still parsed at EOF.
 /// Validate each number and delimiter, including across chunk boundaries.
@@ -19,7 +21,6 @@ impl VectorTrimmer {
     }
 
     pub(super) fn feed(&mut self, buffer: &mut Vec<u8>, bytes: &[u8]) -> bool {
-        const LIMIT: usize = MAX_BUFFER_BYTES * 2;
         for &byte in bytes {
             let space = matches!(byte, b' ' | b'\t' | b'\n' | b'\r');
             if self.start && !space {
@@ -69,10 +70,10 @@ impl VectorTrimmer {
             } else if byte == b'[' {
                 self.start = true;
             }
-            if buffer.len() >= LIMIT {
+            if buffer.len() >= VECTOR_LIMIT {
                 return false;
             }
-            append(buffer, &[byte], LIMIT);
+            append(buffer, &[byte], VECTOR_LIMIT);
         }
         true
     }
