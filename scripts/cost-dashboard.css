@@ -158,7 +158,7 @@ td.amount { text-align:right; font-variant-numeric:tabular-nums; }
 .api-row { border-top:1px solid var(--line); display:grid; grid-template-columns:9px 1fr auto; align-items:center; gap:10px; padding:12px 0; scroll-margin-top:16px; }
 .api-row:target { background: var(--accent-surface); }
 .api-row .money { font-size:.84rem;font-weight:620; }
-.partial, .period.stale { color:var(--warning); } .status {font-size:.78rem}
+.partial, .period.stale { color:var(--warning); }
 footer { padding:19px 0 30px; line-height:1.7; }
 footer span { font-weight:600; color:var(--ink); }
 .empty {padding:18px 22px;}
