@@ -119,6 +119,11 @@ from your local model.
 
 ## Connect an application
 
+Agents that use streaming and function calls can use the optional
+[agent chat listener](deploy/agent-chat/README.md). It serves a single
+Chat Completions API across tiers backed by Messages, Responses or raw Chat.
+The main router's Managed Chat contract stays unchanged.
+
 | Client | SDK base URL | Discovery |
 | --- | --- | --- |
 | OpenAI-style | `http://127.0.0.1:8080/v1` | `GET /v1/models` |
